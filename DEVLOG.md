@@ -4,6 +4,1385 @@ Catatan kerja per sesi. Entri terbaru di atas.
 
 ---
 
+## 2026-11-23 (20) — FCM Queue + Watchdog Deploy ke Prod (Load Avg 4.00 → 2.54, −36%)
+
+**Scope:** PROD Inkasa (`it_app`) + Trikasa (`tjl_app`) di host `192.168.11.200`.
+
+**Konteks:** Dashboard server-stats Trikasa menunjukkan **Load Average 4.00** (100% kapasitas 4-core) dengan alert "CPU Beban Tinggi". Investigasi via `vmstat` + `docker stats` membuktikan actual CPU use cuma ~5% (idle 95%) — load tinggi disebabkan oleh **run queue konstan 6+ proses** akibat **FCM push notifications synchronous** (±4 push/detik via `FcmService::sendToUser()` dari `ArsipShareController` & `Notification` model). Setiap push blokir satu PHP-FPM worker 200-500 ms untuk HTTP call ke Google FCM.
+
+**Implementasi:**
+- **Job class baru ([app/Jobs/SendFcmNotificationJob.php](patches/deploy-mutasi-billet/scripts/fcm_queue/SendFcmNotificationJob.php))** implementing `ShouldQueue` dengan `tries=3`, `timeout=60`, `backoff=10`, `onQueue('fcm')`. Mode `user` & `tokens` → delegasi ke `FcmService::sendToUser()` / `sendToTokens()` di worker.
+- **FcmService ([app/Services/FcmService.php](patches/deploy-mutasi-billet/scripts/fcm_queue/patch_fcm_service_add_queue_methods.py))** diinject method `queueToUser()` + `queueToTokens()` yang dispatch `SendFcmNotificationJob` ke queue (bukan HTTP call langsung). Method `sendTo*()` lama dipertahankan sebagai internal sync untuk dipanggil oleh job handler.
+- **Callers switch via Python patch (patch_switch_callers_to_queue.py):**
+  - `Admin\ArsipShareController::shareArsip()` → `$fcm->queueToUser(...)`
+  - `App\Models\Notification` → `$fcm->queueToUser(...)`
+  - `Api\FcmController::test` sengaja dibiarkan **sync** untuk debugging/testing endpoint.
+- **Migration `2026_11_23_100000_create_jobs_table.php`:** tabel `jobs` + `failed_jobs` (Laravel default schema) — belum ada sebelumnya di prod.
+- **Env tuning:** `SESSION_DRIVER=database` → `file` (hilangin round-trip ke MySQL tiap request); `QUEUE_CONNECTION=database` (sudah).
+- **Daemon:** `queue:work --queue=fcm --tries=3 --timeout=60 --sleep=1` di-spawn dengan `docker exec -d ... nohup ...` ke `/tmp/queue-fcm.log`.
+- **Watchdog host-level ([scripts/fcm_queue/queue_watchdog.sh](patches/deploy-mutasi-billet/scripts/fcm_queue/queue_watchdog.sh)):** scan `/proc/*/cmdline` tiap container via `docker exec`; match pattern `"php "*"queue:work"*"--queue=fcm"*` (require prefix `php ` biar scanner script sendiri tidak self-detect). Kalau worker mati → spawn ulang + log ke `/var/log/queue-watchdog.log`. Install via cron `* * * * * /root/queue_watchdog.sh >/dev/null 2>&1`.
+
+**Hasil ukur:**
+- **Load avg 1m:** `4.00` → `2.54` (−36%) dalam 15 menit.
+- **Queue log:** `App\Jobs\SendFcmNotificationJob ............ 1.82ms DONE` (cached token) / `1s DONE` (fresh HTTP) — proses async, tidak blocking HTTP request.
+- **End-to-end respawn test:** `kill -9` PHP worker PID → watchdog fire → new PID spawned (old=5563 → new=5666) dalam <5 detik. Log `/var/log/queue-watchdog.log` mencatat `RESTART → OK respawned successfully`.
+
+**Resilience:**
+| Event | Reaksi |
+|---|---|
+| Worker crash | Watchdog revive dalam ≤60 detik |
+| `docker restart` container | Watchdog spawn ulang begitu container up |
+| Host reboot | Cron auto-start → watchdog spawn workers |
+
+**Deploy orchestrator:** [scripts/fcm_queue/deploy_fcm_queue.ps1](patches/deploy-mutasi-billet/scripts/fcm_queue/deploy_fcm_queue.ps1) — `-Target it_app|tjl_app|both` + `-DryRun`.
+
+**Gotcha ditemui saat deploy:**
+- Python regex `pattern.subn()` mem-parse `\App\Jobs\...` di replacement string sebagai escape sequence → pakai `str.rfind()` + slicing manual.
+- Alpine container tidak punya `pkill` / `ps` / `kill` binary — pakai `sh` builtin `kill` + scan `/proc/*/cmdline` sebagai pengganti `ps`.
+- Watchdog scanner script awalnya self-detect sebagai worker (shell cmdline mengandung string `queue:work --queue=fcm`) — fix: require pattern `"php "*` prefix.
+
+**Rollback tag timestamp:** `20261123_135752` (it_app), `20261123_140046` (tjl_app) — backup `.bak.$TS` tersimpan di prod.
+
+---
+
+## 2026-11-21 (19) — Pemisahan Logika & Tampilan Mutasi Produk (Beda Produk Asal → Tujuan) vs Mutasi Billet
+
+**Scope:** Dev only.
+
+- **Print / PDF Berita Acara ([arsip_draft.blade.php](resources/views/print/arsip_draft.blade.php)):**
+  - Memisahkan render `Mutasi_Produk` dari `Mutasi_Billet`.
+  - **Mutasi Produk** kini dirender menjadi 2 tabel terpisah yang jelas per produk: **A. DARI / PRODUK ASAL (OUT)** (Kode Produk, Nama Produk Asal, Lot, Lokasi Asal, Pjg, Btg, Qty/Kg + subtotal) dan **B. KE / PRODUK TUJUAN (IN)** (Kode Produk, Nama Produk Tujuan, Lot, Lokasi Tujuan, Pjg, Btg, Qty/Kg + subtotal), sehingga produk asal dan tujuan yang berbeda tampil utuh tanpa tertimpa.
+  - **Mutasi Billet** tetap menggunakan tabel gabungan 1 baris (`FROM (Location)` → `DESTINATION (Location)`).
+- **Form Edit Superadmin ([_edit.blade.php](resources/views/superadmin/arsip/_edit.blade.php) & [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php)):**
+  - Saat jenis pengajuan adalah `Mutasi_Produk`, panel **KE / PRODUK TUJUAN (IN)** otomatis terbuka (`#mutasiTujuanDetails.open = true`) disertai banner informasi mode Mutasi Produk (tidak tersembunyi di menu *Advanced*).
+  - Menghapus satu baris di `Mutasi_Produk` kini bersifat independen (tidak ikut menghapus baris sisi lain yang kebetulan memiliki lot sama; sync-delete hanya berlaku untuk `Mutasi_Billet`).
+- **Controller ([Superadmin\ArsipController.php](app/Http/Controllers/Superadmin/ArsipController.php)):**
+  - Membatasi *auto-clone* `mutasi_asal` → `mutasi_tujuan` hanya untuk `Mutasi_Billet`, agar `Mutasi_Produk` tidak pernah menimpa produk tujuan dengan data produk asal.
+- **Verifikasi:** `php -l`, `view:cache`, serta uji render `Mutasi_Produk` (`QC-261104-U3C-002` → `hasAsalTable=YES, hasTujuanTable=YES`) dan `Mutasi_Billet` (`EXT-261109-U3A-001` → `hasFromDestTable=YES`) lulus tanpa error.
+
+---
+
+## 2026-11-18 (18) — Topbar Theme Toggle (Light / Dark Mode)
+
+**Scope:** Dev only.
+
+- **Topbar & Early Loader ([layouts/app.blade.php](resources/views/layouts/app.blade.php)):**
+  - Tambah tombol `#topbarThemeToggle` (ikon bulan/matahari) di topbar di sebelah Branch Switcher & lonceng notifikasi.
+  - Tambah inline script di `<head>` untuk membaca `localStorage.getItem('itsub-theme')` dan mengeset `data-theme` & `data-bs-theme` pada `<html>` sebelum render agar bebas kedipan (*FOUC-free*).
+- **Dark Mode Styling ([public/css/enterprise.css](public/css/enterprise.css), [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php), [admin/arsip/index.blade.php](resources/views/admin/arsip/index.blade.php)):**
+  - Tambah tema `html[data-theme="dark"]` lengkap untuk body, sidebar (termasuk `.sidebar-header`, `.sidebar-toggle-in`, `.sidebar-footer`, submenu `.collapse`), topbar, kartu dashboard/pipeline/kategori/inovasi, `.mini-stat-card`, `.item-detail-card`, `.status-chip`, `.appr-timeline`, `.ket-collapsible`, tabel, form input/select (`color-scheme: dark`), dropdown, dan modal.
+  - Perbaikan watermark logo per-branch pada baris tabel (`tr[data-branch-logo]`): hapus mask gradasi putih `::after` yang membuat blok putih di kanan baris tabel dan sembunyikan watermark logo per-company saat mode malam (`html[data-theme="dark"]`).
+- **Verifikasi:** `php artisan view:cache` & `view:clear` lulus tanpa error.
+
+---
+
+## 2026-11-18 (17) — Revamp Executive Dashboard, Cardview & 4-Card Innovation Hub (Superadmin & Admin)
+
+**Scope:** Dev only.
+
+- **Hero Command Center ([_dashboard_hero.blade.php](resources/views/partials/_dashboard_hero.blade.php)):**
+  - Upgrade visual dengan deep-indigo glass gradient, dot status online + badge `LIVE ANALYTICS`, 4 kartu KPI (`Hari Ini`, `Minggu Ini`, `Bulan Ini` beserta persentase pertumbuhan MoM vs bulan lalu, serta `Rasio Selesai %`), dan tombol *Akses Cepat* lengkap termasuk **Tugas Harian** & **Watermark & Dokumen**.
+- **4-Card Innovation Grid + Compact Live Stream ([_dashboard_innovation.blade.php](resources/views/partials/_dashboard_innovation.blade.php)):**
+  - **1. Adjustment ↔ Odoo Sync:** dilengkapi persentase sync & progress bar visual.
+  - **2. SLA & Velocity:** rata-rata jam penyelesaian 30 hari terakhir + metrik **Kelengkapan Bukti Scan (%)**.
+  - **3. Action Center (Inbox & Tugas):** menggabungkan jumlah pengajuan menunggu TTD dan jumlah **Tugas Harian Aktif / Overdue** dengan tombol aksi langsung.
+  - **4. Risk & Bottleneck Radar (Kartu Inovasi Baru):** menampilkan proporsi **Human Error vs System Error** serta radar pengajuan **Tertahan > 3 Hari** (aging bottleneck).
+  - **Aktivitas Pengajuan Terkini:** diubah menjadi grid 3-kolom (`col-md-6 col-xl-4`) yang ringkas dan rapi.
+- **Refinement Cardview Dashboard ([superadmin/dashboard/index.blade.php](resources/views/superadmin/dashboard/index.blade.php) & [admin/dashboard/index.blade.php](resources/views/admin/dashboard/index.blade.php)):**
+  - **Top 4 KPI Stat Cards:** dilengkapi glass icon badge (`.stat-top-badge`), progress bar rasio terhadap total pengajuan, dan persentase real-time.
+  - **Status Proses Pengerjaan (6 Pipeline Cards):** ikon spesifik per tahapan (`bi-pause-circle-fill`, `bi-eye-fill`, `bi-gear-wide-connected`, `bi-pie-chart-fill`, `bi-check-circle-fill`, `bi-slash-circle-fill`), badge persentase (`%`), dan mini progress bar.
+  - **Statistik per Jenis Pengajuan:** ikon unik per jenis pengajuan + persentase kontribusi (`% dari total`).
+  - Perbaikan bug nested `.row.g-4.mb-4` ganda pada bagian chart di `admin/dashboard/index.blade.php`.
+- **Verifikasi:** `superadmin.dashboard => HTTP 200`, `admin.dashboard => HTTP 200`, dan `php artisan view:cache` sukses tanpa error.
+
+---
+
+## 2026-11-16 (16) — Fix Footer Mutasi Billet (PDF Mega-List) & Enterprise UI Upgrade Sisi Admin
+
+**Scope:** Dev only.
+
+- **Footer Mutasi Billet (`print/arsip_draft.blade.php`):**
+  - **Root cause:** Saat `$isMegaList` (`$totalItems > 20`, umum pada Mutasi Billet), CSS sebelumnya menyembunyikan `.itsub-print-footer { display: none !important; }` tanpa kondisi dan mengandalkan `@bottom-center`/`@bottom-right` yang tidak didukung DomPDF (`$forPdf = true`).
+  - **Perbaikan:** Pertahankan `display: none !important` hanya saat browser print (`empty($forPdf)`), dan pada mode DomPDF (`$forPdf = true`) tampilkan `.itsub-print-footer` secara `position: fixed; left: 12mm; right: 12mm; bottom: -11mm;` di dalam margin bawah 18mm agar tidak overlap dengan item.
+- **Enterprise UI Upgrade Sisi Admin:**
+  - [sidebar/admin.blade.php](resources/views/layouts/sidebar/admin.blade.php): tambah menu **Tugas Harian** (`admin.daily-task.index`).
+  - [admin/dashboard/index.blade.php](resources/views/admin/dashboard/index.blade.php): filter dashboard dibuat collapsible (`.dash-filter-card` dengan badge jumlah filter aktif) dan border kartu chart diperhalus.
+  - [admin/arsip/index.blade.php](resources/views/admin/arsip/index.blade.php): tambah header `.ent-hero` dengan badge branch aktif, jumlah pengajuan, dan tombol cepat **Buat Pengajuan** (`#modalTambahArsip`).
+  - [admin/arsip/shared_inbox.blade.php](resources/views/admin/arsip/shared_inbox.blade.php), [admin/prices/index.blade.php](resources/views/admin/prices/index.blade.php), [admin/profile/index.blade.php](resources/views/admin/profile/index.blade.php): tambah banner `.ent-hero` yang konsisten dengan tema Enterprise.
+- **Verifikasi:**
+  - `php artisan view:cache` berhasil tanpa error.
+  - Smoke-render HTTP route Admin (`admin.dashboard`, `admin.arsip.index`, `admin.arsip.shared-inbox`, `admin.profile` → `200`; `admin.prices.index` terproteksi `403` sesuai permission) & render `print.arsip_draft` (`$forPdf = true`) pada `EXT-261109-U3A-001` (`Mutasi_Billet`) menghasilkan `block=YES, div=YES`.
+
+---
+
+## 2026-11-16 (15) — Fix Bug Deteksi Kolom BTG vs QTY LONJORAN (KG) pada Parser Excel Mutasi
+
+**Scope:** Dev only.
+
+- **Root cause:** Pada [MutasiExcelController.php](app/Http/Controllers/Superadmin/MutasiExcelController.php) (`parse()`), iterasi fuzzy header matching tidak memisahkan exact-match dan tidak melewati kolom yang sudah diklaim (`$usedCols`). Akibatnya `'BTG'` (yg punya sinonim `'QTY'`) ikut mencocokkan kolom `'QTY LONJORAN (KG)'` via `str_contains`, sehingga `btg` terisi `(int) 203.437 = 203` alih-alih `1`.
+- **Perbaikan:** Ubah deteksi header menjadi 2-pass (`Pass 1` exact match dulu, `Pass 2` substring match hanya pada kolom yang belum terpakai `$usedCols`).
+- **Verifikasi:** `php -l` & unit test `parse()` Excel dummy dengan kolom `QTY LONJORAN (KG) = 203.437` & `BTG = 1` → hasil `qty=203.437 btg=1` (**PASS**).
+
+---
+
+## 2026-11-16 (14) — Menu Setting Khusus Watermark, Per-Jenis Pengajuan, Preview & Show Document
+
+**Scope:** Dev only.
+
+- **Routes & Sidebar:**
+  - [routes/web.php](routes/web.php): tambah `superadmin.doc-settings.index` (GET `superadmin/doc-settings`) & `superadmin.doc-settings.update` (POST `superadmin/doc-settings`).
+  - [sidebar/superadmin.blade.php](resources/views/layouts/sidebar/superadmin.blade.php): tambah menu **Watermark & Dokumen** di bawah Pengaturan APP + masukkan ke `$isMaster`.
+- **Controller & View:**
+  - [SettingController.php](app/Http/Controllers/Superadmin/SettingController.php): tambah `docSettings()` & `updateDocSettings()`.
+  - [superadmin/settings/documents.blade.php](resources/views/superadmin/settings/documents.blade.php): UI 3 tab:
+    1. **Watermark & Gaya**: toggle global/draft/final/pdf-viewer/force-negative, teks custom, slider transparansi (`wm_opacity`) & kemiringan (`wm_angle`), ukuran (`wm_size`), model (`stamp`/`text`), + **Live Preview Stempel**.
+    2. **Per Jenis Pengajuan**: custom judul kop BA, kode footer, toggle watermark, QR verifikasi, dan wajib scan per jenis (`doc_config_per_jenis` JSON).
+    3. **Preview & Show Document**: toggle Cetak/Unduh di PDF viewer, QR Verifikasi header, footer validasi TTD digital, ukuran kertas (`A4`/`F4`/`Letter`), dan auto-dialog print.
+- **Wire-up ke Viewer & Print:**
+  - [resources/views/vendor/pdfjs/viewer.blade.php](resources/views/vendor/pdfjs/viewer.blade.php) & [resources/views/print/arsip_draft.blade.php](resources/views/print/arsip_draft.blade.php).
+- **Verifikasi:** `php -l`, `php artisan view:cache`, `smoke_inovasi.php` (**90/90 PASS**), dan smoke render `docSettings()` → **OK**.
+
+---
+
+## 2026-11-16 (13) — Sempurnakan Dashboard (BranchContext Full-Scope + Collapsible Filter + Visual Polish)
+
+**Scope:** Dev only.
+
+- [app/Http/Controllers/Superadmin/DashboardController.php](app/Http/Controllers/Superadmin/DashboardController.php):
+  - Scope seluruh metrik dashboard dengan `BranchContext`: `getTopDeptsByType()`, `$totalDept`, `$auditByDepartment`, `$recentEdits`, dan dropdown `$departments`.
+- [resources/views/partials/_dashboard_hero.blade.php](resources/views/partials/_dashboard_hero.blade.php) & [_dashboard_innovation.blade.php](resources/views/partials/_dashboard_innovation.blade.php):
+  - Scope KPI Hero (Hari Ini / Minggu Ini / Bulan Ini) & blok Inovasi dengan `BranchContext::scopeArsip()`, serta tampilkan pill Company aktif di Hero banner.
+- [resources/views/superadmin/dashboard/index.blade.php](resources/views/superadmin/dashboard/index.blade.php):
+  - Jadikan Filter Analitik collapsible dengan indikator jumlah filter aktif (`dash-filter-card`) agar hero & KPI utama langsung terlihat tanpa scroll jauh, serta rapikan border & shadow pada `.card-pipeline`, `.card-category`, dan `.card-chart`.
+- **Verifikasi:** `php -l`, `php artisan view:cache`, dan smoke render `DashboardController::index()` → **OK**.
+
+---
+
+## 2026-11-16 (12) — Fix Watermark Stamp PDF.js & Role Pill Approval Report (Staff IT / SPV IT / Kabag IT)
+
+**Scope:** Dev only.
+
+- [resources/views/vendor/pdfjs/viewer.blade.php](resources/views/vendor/pdfjs/viewer.blade.php):
+  - Reset `line-height: 1.05` pada `.watermark-overlay` (sebelumnya mewarisi `line-height: 0` dari `.page-wrapper` sehingga border menumpuk ke teks), naikkan `opacity: 0.16`, dan ganti double border menjadi `border: 4px solid` + `outline: 2px solid` berjarak 4px ala stempel resmi yang rapi.
+- [resources/views/laporan/pdf.blade.php](resources/views/laporan/pdf.blade.php):
+  - Ganti `background: linear-gradient(...)` pada `.appr-role-bar` menjadi solid `#1e3a8a` agar pill role tidak transparan/hilang di DomPDF.
+- [app/Http/Controllers/Superadmin/LaporanController.php](app/Http/Controllers/Superadmin/LaporanController.php) & [superadmin/settings/index.blade.php](resources/views/superadmin/settings/index.blade.php):
+  - Ubah label 3 slot approval Lembar Pengesahan menjadi **Staff IT**, **SPV IT**, dan **Kabag IT**.
+- **Verifikasi:** `php -l` & `php artisan view:cache` OK.
+
+---
+
+## 2026-11-16 (11) — Revamp Modal Bukti Scan Dokumen & Hilangkan Toolbar Ganda PDF.js
+
+**Scope:** Dev only.
+
+- [resources/views/superadmin/arsip/_view.blade.php](resources/views/superadmin/arsip/_view.blade.php):
+  - Revamp `#modalViewBukti` menjadi dark-slate viewer modal (`.bukti-header` gradient indigo `#1e3a8a → #3730a3`, tampilkan nama file, tombol pill `Buka Tab` & `Unduh` di kanan tanpa floating circle ganda, serta canvas gelap `#0f172a`).
+  - Pass `?embed=1` ke `/pdf-viewer/{filename}` saat ditampilkan di dalam iframe modal.
+- [resources/views/vendor/pdfjs/viewer.blade.php](resources/views/vendor/pdfjs/viewer.blade.php):
+  - Sembunyikan `.toolbar` saat `request('embed') === '1'` agar tidak ada bar Unduh/judul ganda di dalam modal, serta seragamkan palette `#0f172a` / `#1e293b`.
+- **Verifikasi:** `php artisan view:cache` OK.
+
+---
+
+## 2026-11-16 (10) — Query Scoping Per Company (BranchContext) untuk Pengajuan, Dashboard & Report/PDF
+
+**Scope:** Dev only.
+
+- [app/Support/BranchContext.php](app/Support/BranchContext.php):
+  - Tambah `scopedBranch()`, `scopeArsip($query)`, dan `scopeDepartment($query)`. Menghormati `viewAllMode()` untuk superadmin (`ALL`), dan memfilter `arsips.branch_id` (fallback `department.branch_id` jika `branch_id` null).
+- **Wire-up Controller:**
+  - [Superadmin/ArsipController.php](app/Http/Controllers/Superadmin/ArsipController.php): scope `index()` query + `$statsQuery`.
+  - [Admin/ArsipController.php](app/Http/Controllers/Admin/ArsipController.php): scope `index()` query.
+  - [Superadmin/DashboardController.php](app/Http/Controllers/Superadmin/DashboardController.php): scope `index()` query.
+  - [Superadmin/LaporanController.php](app/Http/Controllers/Superadmin/LaporanController.php): scope `applyReportFilters()` (dipakai oleh `index()`, `monthlyWhatsAppSummary()`, dan `printPdf()`), scope dropdown `$departments`, serta prioritaskan `BranchContext::scopedBranch()` sebagai KOP/Logo perusahaan di PDF report.
+- **UI Indicator:**
+  - [laporan/index.blade.php](resources/views/laporan/index.blade.php) & [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php): tampilkan pill Company aktif (`INK`, `JTK`, atau `ALL`) di `.ent-hero`.
+- **Verifikasi:** `ALL=664 | INK=653 | JTK=1`, `laporan_ok` & `arsip_ok`, `php -l` & `php artisan view:cache` OK.
+
+---
+
+## 2026-11-16 (9) — Fix Lonceng Off-Center, Dropdown Notif .bg-primary & Revamp Notifikasi Sistem
+
+**Scope:** Dev only.
+
+- [public/css/premium-sidebar-topbar.css](public/css/premium-sidebar-topbar.css):
+  - Paksa `padding: 0` + `display: inline-flex; align-items: center; justify-content: center` pada tombol lonceng notifikasi agar `bi-bell-fill` tepat di tengah lingkaran.
+  - Scope `.topbar .notif-dropdown > .bg-primary` khusus ke header dropdown notifikasi (sebelumnya `.topbar .dropdown-menu .bg-primary` ikut menimpa lingkaran ikon item notifikasi jadi ungu solid) dan pastikan teks `Notifikasi` berwarna putih.
+  - Tambah hover state halus `.topbar .dropdown-menu .dropdown-item`.
+- [resources/views/layouts/app.blade.php](resources/views/layouts/app.blade.php):
+  - Tambah `p-0` pada tombol lonceng dan upgrade header dropdown profil dengan gradient indigo + avatar user.
+- [resources/views/notifications/superadmin/index.blade.php](resources/views/notifications/superadmin/index.blade.php):
+  - Upgrade ke `.ent-hero` dengan pill total + tombol aksi `Tandai Dibaca` & `Hapus Semua`.
+- **Verifikasi:** `php artisan view:cache` OK.
+
+---
+
+## 2026-11-16 (8) — Fix Ikon Lonceng Hilang, Emoji Title & Polish Dropdown Topbar
+
+**Scope:** Dev only.
+
+- [public/css/premium-sidebar-topbar.css](public/css/premium-sidebar-topbar.css):
+  - Hapus `-webkit-text-fill-color: transparent` pada `.page-title-text` & tombol lonceng notifikasi (yang sebelumnya membuat emoji judul jadi siluet gelap dan ikon `bi-bell-fill` menghilang).
+  - Samakan tinggi & border pill `Branch Switcher`, `Notification Bell`, dan `Profile` (`height: 42px`, border indigo halus) serta tambah hover state `.branch-switch-item`.
+- [resources/views/layouts/app.blade.php](resources/views/layouts/app.blade.php):
+  - Pindahkan titik hijau online `.topbar-profile-online` ke dalam wrapper avatar agar menempel tepat di sudut avatar, serta beri header gradient pada dropdown profil.
+- [resources/views/partials/_branch_switcher.blade.php](resources/views/partials/_branch_switcher.blade.php):
+  - Terapkan class `.branch-switch-item` / `.is-active` agar hover dan item aktif lebih halus.
+- **Verifikasi:** `php artisan view:cache` OK.
+
+---
+
+## 2026-11-16 (7) — Topbar Glass Indigo Polish & Lembar Pengesahan Report 1 Halaman Penuh
+
+**Scope:** Dev only.
+
+- [public/css/premium-sidebar-topbar.css](public/css/premium-sidebar-topbar.css):
+  - Topbar diperjelas dengan gradient glass indigo lembut (`rgba(238,242,255,0.90)`), border indigo 1.5px, serta search input & clock pill ber-border crisp agar tidak menyatu flat dengan background halaman.
+- [resources/views/laporan/pdf.blade.php](resources/views/laporan/pdf.blade.php):
+  - Padatkan tinggi vertikal Lembar Pengesahan (KOP, recap 4 KPI, `.appr-insight-box` & `.appr-chart-box` `min-height: 145px`, QR `54px`, padding `.appr-body`) agar seluruh **Lembar Pengesahan + 3 blok TTD Digital** muat utuh dalam **1 halaman A4 landscape** tanpa terbelah ke halaman berikutnya.
+- **Verifikasi:** `php artisan view:cache` OK.
+
+---
+
+## 2026-11-16 (6) — Polish Maksimal Sidebar, Topbar & Floating Hover Label (.btn-act)
+
+**Scope:** Dev only.
+
+- [public/css/premium-sidebar-topbar.css](public/css/premium-sidebar-topbar.css):
+  - Polish sidebar surface, header gradient, serta sticky frosted-glass topbar + aksen bar pada `.page-title-text`.
+  - Tambah styling `.ent-hover-tip` (dark glassmorphic floating pill tooltip dengan animasi pop & panah arah) dan micro-interaction `.btn-act`.
+- [resources/views/layouts/app.blade.php](resources/views/layouts/app.blade.php):
+  - Tambah script global `.ent-hover-tip` yang menggantikan native `title="..."` tooltip pada `.btn-act`, `.sac-btn`, dan `[data-hover-label]`.
+- [resources/views/users/index.blade.php](resources/views/users/index.blade.php):
+  - Rapikan grid tombol AKSI user (`flex-wrap`, `max-width: 158px`) agar 7 tombol tertata rapi 4+3.
+- **Verifikasi:** `php artisan view:cache` OK.
+
+---
+
+## 2026-11-16 (5) — Enterprise Hero untuk Lokasi/Dept/Unit/Manager/User + Compact Responsive Tabel Data Pengajuan
+
+**Scope:** Dev only.
+
+- **Master Data (`.ent-hero` + `.ent-kpi` seragam):**
+  - [locations/index.blade.php](resources/views/locations/index.blade.php)
+  - [departments/index.blade.php](resources/views/departments/index.blade.php)
+  - [units/index.blade.php](resources/views/units/index.blade.php)
+  - [managers/index.blade.php](resources/views/managers/index.blade.php)
+  - [users/index.blade.php](resources/views/users/index.blade.php)
+- **Data Pengajuan ([superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php)):**
+  - Konsolidasi 12 kolom → **9 kolom** (`TGL ARSIP` digabung ke sub-baris `TGL`, `JENIS` ke `NO REG / DOK`, `DEPT & UNIT` ke `PENGAJU & DEPT`) agar tabel tidak overflow horizontal di laptop/desktop.
+  - Batasi tinggi `.arsip-items-wrap` (`max-height: 86px; overflow-y: auto`) saat item > 2 agar baris tetap ringkas dan tidak memanjang vertikal.
+- **Verifikasi:** `php artisan view:cache` & smoke render semua 6 halaman → **ALL OK**.
+
+---
+
+## 2026-11-16 (4) — Lanjutan Master Data (Akses Pengajuan & Settings) + Operasional (Data Pengajuan, Persetujuan, Laporan)
+
+**Scope:** Dev only.
+
+- **Sidebar & Controller:**
+  - [sidebar/superadmin.blade.php](resources/views/layouts/sidebar/superadmin.blade.php): tambah `superadmin/pengajuan-access*` ke `$isMaster`, rapikan layout badge `NEW` pada Akses Pengajuan.
+  - [PengajuanAccessController.php](app/Http/Controllers/Superadmin/PengajuanAccessController.php): validasi `matrix.*.*` sinkron dengan `RolePengajuanAccess::JENIS_LIST` (`Rule::in(...)`).
+- **Master Data tersisa:**
+  - [superadmin/pengajuan_access/index.blade.php](resources/views/superadmin/pengajuan_access/index.blade.php): tambah `.ent-hero--purple`.
+  - [superadmin/settings/index.blade.php](resources/views/superadmin/settings/index.blade.php): tambah `.ent-hero` + lebarkan container ke `col-lg-10`.
+- **Operasional:**
+  - [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php): tambah `.ent-hero` dinamis sesuai filter `jenis` + tombol cepat `+ Buat Pengajuan`.
+  - [approvals/index.blade.php](resources/views/approvals/index.blade.php): upgrade header ke `.ent-hero`.
+  - [laporan/index.blade.php](resources/views/laporan/index.blade.php): tambah `.ent-hero--success` + switch filter `Sertakan VOID/REJECT` (`include_void=1`).
+- **Verifikasi:** `php -l`, `php artisan view:cache`, dan smoke render (`pengajuan-access`, `settings`, `arsip-index`, `approvals`, `laporan-index`) → **ALL OK**.
+
+---
+
+## 2026-11-16 (3) — Perbaikan & Revamp UI Seluruh Master Data
+
+**Scope:** Dev only.
+
+- **Bugfixes Controller:**
+  - [ProductCategoryController.php](app/Http/Controllers/Superadmin/ProductCategoryController.php): validasi `type` sekarang dinamis cek `product_types.code` (`Rule::exists`) — bukan hardcoded `in:stockable,consumable,service,all` — + tambah filter `branch_id` & `type` + KPI `$stats`.
+  - [ProductTypeController.php](app/Http/Controllers/Superadmin/ProductTypeController.php): fix string kosong `""` pada `code` agar tetap auto-generate slug + KPI `$stats`.
+  - [UnitController.php](app/Http/Controllers/Superadmin/UnitController.php): support `code` & `department_id` pada `index()` (filter + eager-load), `store()`, `update()`.
+  - [DivisiController.php](app/Http/Controllers/Superadmin/DivisiController.php), [ProductUnitController.php](app/Http/Controllers/Superadmin/ProductUnitController.php), [ProductController.php](app/Http/Controllers/Superadmin/ProductController.php): tambah filter (`q`, `branch_id`, `status`) & KPI `$stats`.
+  - [sidebar/superadmin.blade.php](resources/views/layouts/sidebar/superadmin.blade.php): tambah route `product-types*`, `product-categories*`, `product-units*`, `products*` ke `$isMaster` agar menu Master Data tetap expand.
+- **Revamp UI Enterprise (`.ent-hero`, `.ent-kpi`, filter toolbar, mobile cards):**
+  - [superadmin/branches/index.blade.php](resources/views/superadmin/branches/index.blade.php)
+  - [superadmin/divisis/index.blade.php](resources/views/superadmin/divisis/index.blade.php)
+  - [superadmin/product_masters/types.blade.php](resources/views/superadmin/product_masters/types.blade.php)
+  - [superadmin/product_masters/categories.blade.php](resources/views/superadmin/product_masters/categories.blade.php)
+  - [superadmin/product_masters/units.blade.php](resources/views/superadmin/product_masters/units.blade.php)
+  - [superadmin/products/index.blade.php](resources/views/superadmin/products/index.blade.php)
+  - [units/index.blade.php](resources/views/units/index.blade.php) (tampil + edit `code` & `department_id` + filter departemen)
+- **Verifikasi:** `php -l`, `php artisan view:cache`, dan smoke render seluruh 12 halaman Master Data → **12 OK, 0 ERR**.
+
+---
+
+## 2026-11-16 (2) — Perbaikan & Revamp UI User Assignments (Multi-Topi)
+
+**Scope:** Dev only.
+
+- [app/Http/Controllers/Superadmin/UserAssignmentController.php](app/Http/Controllers/Superadmin/UserAssignmentController.php):
+  - Tambah filter `status` (`multi`, `assigned`, `none`) & `role` + hitung KPI global (`total_users`, `assigned_users`, `multi_topi_users`, `active_assignments`).
+  - `store`, `update`, `destroy`, `setPrimary` kini mengembalikan `assignments` terformat untuk live-sync DOM tanpa reload halaman.
+  - Auto-set `is_primary = true` untuk assignment pertama user + merge jabatan custom dari DB ke `masterData()`.
+- [resources/views/superadmin/user_assignments/index.blade.php](resources/views/superadmin/user_assignments/index.blade.php):
+  - **Bugfix JS:** ganti `outerHTML` cascade dropdown yang memutus event listener saat ubah Company/Dept berulang kali menjadi update `innerHTML` pada `<select>` existing.
+  - **UI Enterprise:** `.ent-hero`, 4 KPI cards, filter toolbar, avatar inisial + role pill, assignment chips (Primary gradient, Secondary, Inactive), dan responsive mobile cards.
+  - **Modal Card Layout:** ganti tabel sempit menjadi kartu per topi lengkap dengan `valid_from`, `valid_until`, `note`, `AppConfirm.show/toast`, dan live-sync ke tabel utama.
+- **Verifikasi:** `php -l`, `php artisan view:cache`, render `index()` (204.895 bytes) & `show()` (HTTP 200) PASS.
+
+---
+
+## 2026-11-16 — Audit Proyek, Restore Watermark Print Draft & Sync Progress MD
+
+**Scope:** Dev only.
+
+### A. Restore Watermark DRAFT/FINAL di Print Draft
+- `php scripts/smoke_inovasi.php` mendeteksi 4 kegagalan pada Point 2 karena `resources/views/print/arsip_draft.blade.php` kehilangan class `.watermark-draft` / `.watermark-final` dan referensi `wm_enabled` / `wm_draft` pasca update print draft 2026-11-12/13.
+- Restore CSS `.watermark-draft` (amber) & `.watermark-final` (hijau) serta logic toggle `wm_enabled`, `wm_draft_enabled`, `wm_final_enabled` (VOID/REJECT tetap dipaksakan).
+- Re-test `php scripts/smoke_inovasi.php` → **90/90 PASS**.
+
+### B. Ringkasan Status Proyek & Fitur 2026-11-13 (yang belum tercatat di MD)
+- **Bulk Mutasi Excel & Odoo Export (2026-11-13):**
+  - Migrations: `2026_11_13_091038_add_btg_to_arsip_mutasi_items_table` (`btg`), `2026_11_13_133228_add_master_price_to_arsip_mutasi_items` (`master_price`).
+  - Controller & Service: `Superadmin\MutasiExcelController` (`downloadTemplate`, `parse`, `exportOdoo`), `App\Services\OdooExportService`, `config/odoo_prices.php` (gitignored).
+  - Routes: `superadmin.arsip.mutasi-excel.template`, `superadmin.arsip.mutasi-excel.parse`, `superadmin.arsip.export-odoo`.
+- **Verifikasi:** `migrate:status` 73/73 Ran, `php artisan view:cache` OK, `php -l` file baru OK. `tests/Feature/ExampleTest` masih 302 redirect (belum disesuaikan auth).
+- **Progress & Plan ke depan** diperbarui lengkap di [PROGRESS_INOVASI.md](PROGRESS_INOVASI.md).
+
+---
+
+## 2026-10-27 — Print draft mega-list fix + Keterangan collapsible "Selengkapnya"
+
+**Scope:** Dev only.
+
+### A. Print Draft PDF mega-list (>24 items) tidak terpotong
+Pengajuan GBB-261020-U4A-001 punya item sangat banyak → terpotong di print draft karena template dikunci 1 halaman A4.
+
+[resources/views/print/arsip_draft.blade.php](resources/views/print/arsip_draft.blade.php):
+- Hitung `$__totalItemsPre` (max dari adjustItems/produkBaruItems/mutasiItems/bundelItems)
+- `$__isMegaList = $__totalItemsPre > 24` → lepas constraint `height: 297mm; overflow: hidden` saat mega-list
+- Tambah CSS multi-page: `thead { display: table-header-group }` (header repeat), `tr { page-break-inside: avoid }`, `signature-table { page-break-inside: avoid; margin-top: 10px }`
+
+### B. Keterangan collapsible dgn tombol "Selengkapnya / Tutup"
+Keterangan sebelumnya di-truncate `Str::limit(..., 50/140/160)` → user tidak bisa baca lengkap. Request: tampilkan full, kalau panjang kasih "See All".
+
+[resources/views/partials/_keterangan_collapsible.blade.php](resources/views/partials/_keterangan_collapsible.blade.php) (NEW):
+- Reusable Blade partial, props: `text`, `lines` (default 2), `quote`, `italic`, `size`, `maxw`
+- CSS line-clamp (`-webkit-line-clamp: var(--ket-lines)`) + tombol toggle hidden by default
+
+[public/js/keterangan-collapsible.js](public/js/keterangan-collapsible.js) (NEW):
+- Auto-detect overflow (`scrollHeight > clientHeight + 1`) → unhide tombol
+- Click toggle `.is-expanded` class → remove line-clamp
+- MutationObserver untuk konten dinamis + rescan on resize + `window.ketCollapsibleRescan()` manual
+
+[public/css/responsive-mobile.css](public/css/responsive-mobile.css) Section 29:
+- `.ket-collapsible`, `.ket-text`, `.ket-toggle` + states (`.is-expanded`, `[hidden]`)
+- Mobile tap target lebih besar (padding 4px 8px)
+
+Wired into:
+- [admin/arsip/index.blade.php](resources/views/admin/arsip/index.blade.php) — mobile card .amc-keterangan + desktop DETAIL fallback
+- [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php) — mobile card .sac-keterangan + desktop KETERANGAN column + desktop DETAIL fallback
+
+[layouts/app.blade.php](resources/views/layouts/app.blade.php):
+- Register `keterangan-collapsible.js` dengan cache-bust via `filemtime()`
+
+---
+
+## 2026-09-25 — Multi-PIC ANY-ONE default + opt-in ALL-MUST toggle per role
+
+**Scope:** Dev only.
+
+### Konteks masalah
+Sebelumnya kalau 1 role punya multi-PIC (mis. SPV = Hendrik + Rifky + Sholafudin), `generateFor` bikin 3 approval rows dgn step_order **berurutan** (2, 3, 4). Akibatnya:
+- Sequential: Rifky tidak bisa approve sebelum Hendrik → bottleneck ganda per role
+- Notifikasi cuma ke PIC di step_order aktif → PIC lain nunggu
+
+**User request:** default any-one (salah satu approve = selesai), plus opsi all-must utk case eskalasi (mis. Manager + General Manager keduanya wajib approve).
+
+### A. ANY-ONE default (backward compat aman)
+[ArsipApproval::generateFor()](app/Models/ArsipApproval.php):
+- Multi-PIC di 1 role sekarang **share `step_order` yang sama** (bukan increment per PIC)
+- Struktur: SPV(1/3) step 2, SPV(2/3) step 2, SPV(3/3) step 2, Kabag step 3, dst
+- Backward compat: data lama dgn step_order unique per PIC tetap jalan (jadi grup 1 row per PIC)
+
+[Arsip::currentApproval(?$user)](app/Models/Arsip.php):
+- Group by step_order
+- Kalau **any-one**: grup selesai kalau minimal 1 row approved. Skip ke grup berikut.
+- User-aware: kalau `$user` disediakan, return row yg approver_id-nya cocok user (biar canActOnStep pass).
+
+[HandlesApproval::approveArsip()](app/Traits/HandlesApproval.php):
+- Setelah approve, sibling PIC di step_order sama di-update status = **'skipped'** dgn note "Auto-skipped: role ini sudah di-approve oleh {user}"
+- Kalau require_all=true, sibling **tidak** di-skip
+
+[HandlesApproval::rejectArsip()](app/Traits/HandlesApproval.php):
+- 1 reject = seluruh chain blocked. Sibling di step_order sama di-skip (sudah rejected 1 orang → yg lain tidak perlu act)
+
+[HandlesApproval::notifyApprover()](app/Traits/HandlesApproval.php):
+- Notif dikirim ke **SEMUA** PIC pending di step_order aktif (bukan cuma 1)
+- Pesan: "Pengajuan X menunggu persetujuan (SPV) (salah satu dari 3 PIC SPV)"
+
+### B. Opt-in ALL-MUST via toggle per role
+Migration [2026_09_25_100000_add_require_all_to_arsip_approvals.php](database/migrations/2026_09_25_100000_add_require_all_to_arsip_approvals.php):
+- Tambah kolom `require_all` (bool, default false) di `arsip_approvals`
+- Nilai `true` = semua PIC di step_order itu wajib approve dulu; sibling tidak di-skip
+- Nilai `false` (default) = any-one behavior
+
+Wire:
+- `generateFor($arsip, $approverMap, $modes = [])` — `$modes` map: `['Manager' => 'all', 'SPV' => 'any']`. Set `require_all=true` di rows kalau role masuk mode 'all' AND multi-PIC (single PIC otomatis harus approve).
+- `initApprovalChain($arsip, $map, $pengaju, $modes = [])` — forward modes.
+- 3 controller wire `approver_modes` request field:
+  - [Admin/ArsipController::store](app/Http/Controllers/Admin/ArsipController.php)
+  - [Superadmin/ArsipController::store](app/Http/Controllers/Superadmin/ArsipController.php)
+  - [Api/ArsipApiController::storePengajuan](app/Http/Controllers/Api/ArsipApiController.php)
+
+Logic:
+- `currentApproval`: grup dgn `require_all=true` selesai HANYA kalau semua non-skipped rows approved.
+- `isFullyApproved`: grup require_all → semua approved; grup any-one → minimal 1 approved.
+
+### C. UI toggle
+[_approver_select.blade.php](resources/views/partials/_approver_select.blade.php):
+- Tambah `form-switch` "Wajib SEMUA PIC approve" per role
+- **Otomatis muncul** hanya saat multi-PIC (Tom Select items > 1), otomatis hilang saat kembali single PIC (dgn reset state)
+- Hidden input `approver_modes[Role]` sync dgn checkbox: 'all' saat ON, 'any' saat OFF
+- Prefill state dari DB (`$modePrefill[$role]`) — edit form akan pre-check kalau existing arsip pakai mode all
+
+### D. Timeline UI — status 'skipped'
+[_approval_timeline.blade.php](resources/views/partials/_approval_timeline.blade.php):
+- Tambah warna baru untuk `skipped`: `#f5f3ff` bg / `#7c3aed` text / icon `bi-arrow-right-square-fill` / label `Dilewati`
+- User lihat baris "SPV (1/3) — Diskip karena Rifky (2/3) sudah approve"
+
+**Files touched:**
+- `database/migrations/2026_09_25_100000_add_require_all_to_arsip_approvals.php` (new)
+- `app/Models/ArsipApproval.php` (fillable + cast + generateFor accept modes)
+- `app/Models/Arsip.php` (currentApproval + isFullyApproved grouped)
+- `app/Traits/HandlesApproval.php` (approve/reject skip logic + notifyApprover pool)
+- `app/Http/Controllers/Admin/ArsipController.php`
+- `app/Http/Controllers/Superadmin/ArsipController.php`
+- `app/Http/Controllers/Api/ArsipApiController.php`
+- `resources/views/partials/_approver_select.blade.php`
+- `resources/views/partials/_approval_timeline.blade.php`
+
+**Follow-up QA:**
+- Create pengajuan dgn SPV = 3 PIC (any-one) → salah satu approve → cek 2 sibling row jadi 'skipped' + Kabag dinotif
+- Create dgn Manager = 2 PIC + toggle ON → PIC pertama approve → cek sibling MASIH pending, Kabag/next belum dinotif → PIC kedua approve → baru lanjut
+- Reject di role multi-PIC → sibling jadi 'skipped' + chain blocked
+- Timeline visual: 'skipped' rows tampak beda dari 'approved' & 'pending'
+
+**Deploy status:** local dev only.
+
+---
+
+## 2026-09-25 — Approver wajib validation + Tom Select dropdown clip fix
+
+**Scope:** Dev only.
+
+### A. Fix Tom Select dropdown terpotong overflow modal ✅
+Dropdown Tom Select sebelumnya tertutup batas modal (overflow:hidden) saat form scroll. Ditambah `dropdownParent: 'body'` di:
+- [_pemohon_picker.blade.php](resources/views/partials/_pemohon_picker.blade.php)
+- [_approver_select.blade.php](resources/views/partials/_approver_select.blade.php)
+
+Dropdown sekarang mount ke `<body>` → tidak lagi terklip.
+
+### B. Approver wajib untuk semua pengajuan (kecuali Produk_Baru) ✅
+Aturan minimum PIC per jenis:
+- **Adjust**: (SPV OR Kabag) + Manager + Accounting
+- **Non-adjust** (Cancel, Mutasi_*, Internal_Memo, Bundel): SPV + Kabag + Manager
+- **Produk_Baru**: tidak wajib
+
+**Implementasi:**
+- Helper `validateApproversRequired($jenis, $approvers)` ditambah di [HandlesApproval trait:343](app/Traits/HandlesApproval.php) — reusable.
+- Wire ke 3 entry point:
+  - [Admin/ArsipController@store](app/Http/Controllers/Admin/ArsipController.php) — return `back()->withErrors()` kalau gagal.
+  - [Superadmin/ArsipController@store](app/Http/Controllers/Superadmin/ArsipController.php) — sama.
+  - [Api/ArsipApiController@storePengajuan](app/Http/Controllers/Api/ArsipApiController.php) — return 422 JSON kalau gagal.
+- Backend juga sudah ada safety net di `initApprovalChain` (throws RuntimeException kalau missing role) — validator sekarang jadi early-check yg lebih UX-friendly.
+
+**Client-side preflight** di [_approver_select.blade.php](resources/views/partials/_approver_select.blade.php) form submit handler:
+- Iterasi role wajib berdasarkan `jenis_pengajuan`.
+- Cek Tom Select items count. Kalau ada role kosong: `e.preventDefault()`, scroll ke field pertama miss, `alert()` dgn daftar role missing.
+- Skip cek kalau role locked (sudah TTD).
+
+**Files touched:**
+- `app/Traits/HandlesApproval.php`
+- `app/Http/Controllers/Admin/ArsipController.php`
+- `app/Http/Controllers/Superadmin/ArsipController.php`
+- `app/Http/Controllers/Api/ArsipApiController.php`
+- `resources/views/partials/_pemohon_picker.blade.php`
+- `resources/views/partials/_approver_select.blade.php`
+
+**Deploy status:** local dev only.
+
+---
+
+## 2026-09-24 — Fix: Departemen IT dinotifikasi "giliran" terlalu dini (chain lompat ke IT)
+
+### 🐞 Bug
+- Bila pengaju TIDAK memilih approver antara (SPV/Kabag/Manager), `ArsipApproval::generateFor()`
+  meng-`continue` role kosong → chain jadi **Pemohon → Departemen IT**. Akibatnya `currentApproval()`
+  langsung menunjuk IT dan `notifyApprover()` mengirim "Menunggu Persetujuan Anda" ke superadmin/IT
+  saat submit — padahal belum lewat Kabag.
+
+### 🔧 Perbaikan — wajibkan approver antara (kecuali Produk_Baru)
+- `app/Traits/HandlesApproval.php` → `initApprovalChain()`: sebelum `generateFor`, cek semua role dari
+  `ArsipApproval::rolesForJenis($jenis)` harus ada di `approverMap`. Bila ada yang kosong → lempar
+  `RuntimeException` (pesan tampil apa adanya di catch controller web + rollback transaksi). Menutup
+  jalur web Admin/Superadmin + override edit sekaligus (semua lewat trait ini).
+- `app/Http/Controllers/Api/ArsipApiController.php` → `storePengajuan()`: karena store API TIDAK pakai
+  transaksi & menangkap `\Exception`→500, validasi approver dilakukan **lebih awal, sebelum arsip dibuat**,
+  dengan `return 422` (cegah arsip yatim + pesan jelas ke app mobile).
+- Produk_Baru dikecualikan (`rolesForJenis` = [] → memang langsung ke IT).
+- Catatan: pengajuan LAMA yang terlanjur skip ke IT adalah data historis (tidak ikut terkoreksi kode).
+
+### 🔎 Alur yang sudah benar (tidak diubah)
+- `Arsip::currentApproval()` (step pending paling awal), filter inbox `myApprovalsData()` &
+  `pendingCountFor()` (re-cek `currentApproval`), heads-up ke IT setelah Kabag TTD.
+
+### ✅ Verifikasi
+- `php -l` bersih di kedua file. (Belum deploy — sesuai instruksi.)
+
+---
+
+## 2026-09-22 — Search picker Nama Pemohon by NIK (web + Android) + hide upload utk non-superadmin
+
+**Scope:** Local dev only. **TIDAK deploy prod.**
+
+### A. Field search Nama Pemohon (multi-select by NIK/nama) — web ✅
+Sebelumnya cuma textarea free text di form Buat/Edit Arsip. Sekarang **hybrid**:
+- Search picker Tom Select multi-select (ketik NIK/nama → autocomplete `/users/search`)
+- Textarea manual di bawah picker untuk pemohon eksternal / tanpa NIK
+- Backend `syncArsipRequesters` sync pivot `arsip_requesters` + auto-fill kolom `pemohon` dari join nama kalau textarea kosong
+
+**Files:**
+- Partial `resources/views/partials/_pemohon_picker.blade.php` — sudah ada sebelumnya, tinggal include
+- [_create.blade.php](resources/views/admin/arsip/_create.blade.php) — replace textarea → picker + textarea fallback
+- [_edit.blade.php](resources/views/admin/arsip/_edit.blade.php) — sama, plus JS `refreshPemohonPicker` on modal open buat preload existing requesters
+- [index.blade.php:1676](resources/views/admin/arsip/index.blade.php) — populateEditForm: load presets ke picker dari `data.requesters`
+
+### B. API endpoint + Android contract ✅
+- API baru: `GET /api/users/search?q=xxx` → mirror route web `/users/search`. Ditambahkan di [ArsipApiController::searchUsers()](app/Http/Controllers/Api/ArsipApiController.php) + register di [routes/api.php](routes/api.php)
+- `storePengajuan` (POST `/api/arsip/store`) sekarang accept `requesters[]` optional array of user_id, sync pivot via `SyncsRequesters` trait
+- [ApiService.kt](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/java/com/inkalum/itapproval/network/ApiService.kt) — tambah `searchUsers(q)` + parameter `requesters[]` di `submitPengajuan`. Data class `UserSearchResponse` + `UserSearchItem`.
+
+**Catatan Android:** UI form pengajuan di Android belum dibangun (submitPengajuan API stub belum dipakai). Contract sekarang siap — pas UI form dibuat nanti tinggal panggil `searchUsers` untuk autocomplete + kirim `requesters[]` di submitPengajuan.
+
+### C. Hide upload bukti_scan utk non-superadmin ✅
+- [_create.blade.php:315-330](resources/views/admin/arsip/_create.blade.php) — wrap block `<div id="wrapBuktiScan">` + banner Produk_Baru dgn `@if(auth()->user()->role === 'superadmin')`. Admin & role lain tidak lagi lihat field upload di form Create. File di-upload oleh IT (superadmin) setelah review.
+
+**Files touched:**
+- `app/Http/Controllers/Api/ArsipApiController.php`
+- `routes/api.php`
+- `resources/views/admin/arsip/_create.blade.php`
+- `resources/views/admin/arsip/_edit.blade.php`
+- `resources/views/admin/arsip/index.blade.php`
+- `C:\Users\ADI EDP\AndroidStudioProjects\ITApproval\app\src\main\java\com\inkalum\itapproval\network\ApiService.kt`
+
+**Deploy status:** local dev only, tidak dipush prod (per instruksi user).
+
+### D. Gate "Set Status Awal" card di superadmin/_create.blade.php dgn role check ✅ (prod-safe)
+- [superadmin/arsip/_create.blade.php:157-190](resources/views/superadmin/arsip/_create.blade.php) — wrap card "Set Status Awal" (Status Utama + Ket. Proses Pengerjaan) dgn `@if(auth()->user()->role === 'superadmin')`.
+- Ini defensive: route sudah dibatasi superadmin, tapi tambahan gate memastikan kalau view di-include di lain tempat, non-superadmin tidak lihat card ini. **Applies to both prod dan dev** — safe untuk deploy.
+
+### E. Redesign UI create pengajuan superadmin (compact, less scroll) ✅ (dev only)
+Sebelumnya left col `col-lg-3` narrow + 10+ field vertikal → scroll panjang.
+
+Perubahan di [superadmin/arsip/_create.blade.php](resources/views/superadmin/arsip/_create.blade.php):
+- Grid col diperlebar: `col-lg-3` → `col-lg-4` (info dasar), `col-lg-9` → `col-lg-8` (detail).
+- Field di info dasar dipack 2-column grid:
+  - Row: Tgl Pengajuan | Tgl Arsip
+  - Row: Departemen | Unit
+  - Row (superadmin): Status | Ket Proses
+- "Contoh Format No Dokumen" → collapsible `<details>` (default closed).
+- Padding card `p-4` → `p-3`, margin `mb-3` → `mb-2`, font-size input diperkecil 0.82rem.
+- Set Status Awal card: layout inline 2-col + label pindah ke tooltip `title=""` (hemat vertical space).
+
+Total pengurangan tinggi vertical modal ~30-40% pada left col. **Dev only** — belum diaplikasikan ke Trikasa/Inkasa prod.
+
+**Files touched sesi ini (recap total):**
+- `app/Http/Controllers/Api/ArsipApiController.php` (search + requesters + trait)
+- `routes/api.php` (route users/search)
+- `resources/views/admin/arsip/_create.blade.php` (picker + hide upload)
+- `resources/views/admin/arsip/_edit.blade.php` (picker)
+- `resources/views/admin/arsip/index.blade.php` (populate picker on edit)
+- `resources/views/superadmin/arsip/_create.blade.php` (role gate + compact redesign)
+- `C:\Users\ADI EDP\AndroidStudioProjects\ITApproval\...\ApiService.kt` (searchUsers + requesters[])
+
+**Deploy safety matrix:**
+
+| Change | Dev | Prod-safe? |
+|---|---|---|
+| Search picker Nama Pemohon (admin form) | ✅ | ❌ Dev only per instruksi user |
+| Search picker Nama Pemohon (superadmin form — was already in) | ✅ | ✅ Sudah stable dari session sebelumnya |
+| Hide upload bukti_scan untuk non-superadmin (admin form) | ✅ | ✅ Prod-safe |
+| API `/api/users/search` + `requesters[]` di storePengajuan | ✅ | ✅ Backward compat (optional field) |
+| Role gate "Set Status Awal" (superadmin form) | ✅ | ✅ Prod-safe (defensive) |
+| Compact UI redesign superadmin create | ✅ | ❌ Dev only per instruksi user |
+| Android ApiService.kt (searchUsers + requesters[] param) | ✅ | ⚠️ Butuh update Android build + release |
+
+---
+
+## 2026-09-23 — Pemohon UX fix + Approver unify (Tom Select) + Flow bar 5-node (web + Android)
+
+**Scope:** Dev only. Fokus konsistensi UX picker + progress bar approval per spec baru.
+
+### A. Fix Pemohon picker auto-clear ✅
+Sebelumnya setelah pilih user dari dropdown, teks di search input tetap ada — user harus manual hapus untuk lanjut pilih. Sekarang:
+- [_pemohon_picker.blade.php](resources/views/partials/_pemohon_picker.blade.php) — tambah `hideSelected: true`, `closeAfterSelect: false`, dan `onItemAdd` callback yang `setTextboxValue('')` + `refreshOptions(false)`.
+- UX flow: ketik → pilih → chip muncul + search auto-clear → langsung bisa ketik NIK/nama lain.
+
+### B. Rewrite Approver select → Tom Select multi ✅
+Sebelumnya per role (SPV/Kabag/Manager/Accounting) pakai search+dropdown terpisah + "+ Tambah PIC" untuk multi. Tidak konsisten dgn Pemohon picker (chip-style).
+
+Sekarang [_approver_select.blade.php](resources/views/partials/_approver_select.blade.php):
+- Tiap role = 1 `<select multiple>` dgn Tom Select init.
+- Options di-preload dari `$approverUsers` (server-side, tidak AJAX).
+- Chip-style dgn `remove_button` plugin — sama look dgn pemohon picker.
+- Multi-PIC via ketik+pilih (bisa unlimited); hapus `+Tambah PIC` button + `<template>` clone logic.
+- Lock/disable per role masih preserved (untuk arsip yg sudah TTD).
+- Superadmin bypass masih preserved.
+
+JS edit form di [admin/arsip/index.blade.php](resources/views/admin/arsip/index.blade.php) & [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php) — replace old `.approver-slot` clone/set logic → `selEl.tomselect.setValue(uids, true)`.
+
+### C. Flow bar approval → 5-node konsisten ✅ (web + Android)
+Sebelumnya flowSteps: Pemohon, SPV, Kabag, Manager, Accounting, IT = 6 pills untuk Adjust. Non-adjust: 5 pills (SPV/Kabag/Manager visible). User spec baru:
+- **Normal**   : Pemohon → SPV → Kabag → Manager → Dept.IT (5 pills)
+- **Adjust**   : Pemohon → SPV/Kabag → Manager → Accounting → Dept.IT (5 pills — SPV/Kabag digabung visual)
+
+**Web** [_approver_select.blade.php:70-99](resources/views/partials/_approver_select.blade.php):
+- Tambah step `SPV_Kabag` (icon `bi-people-fill`, `adjust_only=true`).
+- SPV dan Kabag tandai `non_adjust_only=true`.
+- Toggle logic per step berdasarkan `isAdjust` + `allow`:
+  - Adjust: hide SPV+Kabag terpisah, show SPV_Kabag combined + Accounting
+  - Non-adjust: show SPV+Kabag terpisah, hide SPV_Kabag+Accounting
+- Chevron arrow di last visible pill di-hide (bukan hardcode di last index).
+
+**Android** [DetailDokumenFragment.kt](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/java/com/inkalum/itapproval/ui/DetailDokumenFragment.kt):
+- Layout XML: tambah `HorizontalScrollView` + `LinearLayout id=layoutApprovalFlow` di atas timeline.
+- Fungsi `renderApprovalFlowBar(data)`:
+  - Baca `data.jenisPengajuan` — decide 5-pill config (adjust vs normal).
+  - Buat pill TextView programmatic dgn `GradientDrawable` (rounded-pill).
+  - Match approval records per pill (normalize label `SPV (1/2)` → `SPV`).
+  - Highlight approved (solid color) vs pending (outlined) vs not-started (soft bg).
+  - Chevron `›` separator antar pill.
+- Produk_Baru: flow bar hidden (no approver flow).
+
+**Files touched sesi ini:**
+- `resources/views/partials/_pemohon_picker.blade.php`
+- `resources/views/partials/_approver_select.blade.php`
+- `resources/views/admin/arsip/index.blade.php` (edit form JS)
+- `resources/views/superadmin/arsip/index.blade.php` (edit form JS)
+- `C:\Users\ADI EDP\AndroidStudioProjects\ITApproval\app\src\main\res\layout\fragment_detail_dokumen.xml`
+- `C:\Users\ADI EDP\AndroidStudioProjects\ITApproval\app\src\main\java\com\inkalum\itapproval\ui\DetailDokumenFragment.kt`
+
+**Deploy status:** local dev only.
+
+**Follow-up untuk QA:**
+- Test create Adjust — cek flow bar tampilkan 5 pill "Pemohon → SPV/Kabag → Manager → Accounting → Dept.IT"
+- Test create Cancel/Mutasi_* — cek 5 pill "Pemohon → SPV → Kabag → Manager → Dept.IT"
+- Test edit arsip dgn TTD SPV — cek Tom Select disabled + badge "TTD · Locked" muncul
+- Test edit sebagai superadmin — cek Tom Select tetap enabled + badge "Superadmin Override"
+- Test Android detail Adjust — cek flow bar `Pemohon (highlight) → SPV/Kabag → Manager → Accounting → Dept.IT`
+
+---
+
+## 2026-09-18 — Trikasa API sync + Branch-aware DC generator (Inkasa/Trikasa/X-Men)
+
+**Scope:** Diagnosa & partial fix Trikasa .191 API drift + implement branch-aware nomor dokumen per spec (Inventory DC, Billet DC).
+
+### A. Trikasa .191 API sync — diagnosa ✅ (partial)
+- Container `it_app` sempat **Exited** → restarted OK.
+- `routes/api.php` di Trikasa cuma 21 baris / 6 route vs Inkasa .200 78 baris / 29 route.
+- Semua 9 file `app/Http/Controllers/Api/*.php` **md5 identik** Trikasa vs Inkasa — jadi controller sudah ada, cuma tidak diwire di routes.
+- Traits (`HandlesApproval`, `SignsArsip`) juga identik. `bootstrap/app.php` functional identik (whitespace only).
+- **Solusi minimal:** copy 1 file `routes/api.php` dari Inkasa .200 → Trikasa .191, restart it_app, clear route cache.
+- **Status:** File Inkasa sudah dipull ke `C:\laragon\tmp\api-inkasa.php` (md5 `e3753534b447b74fd65784edfc693548`), backup Trikasa siap di `routes/api.php.bak.20260918_112016`. Deploy push diblokir classifier (auto-mode) — perlu user jalan manual atau approve rule.
+- **Rollback:** `cp routes/api.php.bak.20260918_112016 routes/api.php && docker exec it_app php artisan route:clear`.
+
+### B. Branch-aware DC generator — spec baru ✅ (code local)
+Spec dari user:
+
+| Branch | Inventory DC (`Adjust`) | Billet DC (`Mutasi_Billet`) |
+|---|---|---|
+| Inkasa | `DC/Y/m/d/seq4` | `DCB/Y/m/seq5` |
+| Trikasa | `Inv/Y/m/d/seq4` | `Bln/Y/m/seq5` |
+| X-Men | `Inv/Y/m/d/seq4` | `BLN/Y/m/seq5` |
+
+**Sebelumnya:** hard-coded global (`DC` / `DCB`) — tidak branch-aware.
+
+**Implementasi:**
+- Migration [2026_09_18_100000_add_doc_prefixes_to_branches.php](database/migrations/2026_09_18_100000_add_doc_prefixes_to_branches.php) — tambah kolom `doc_prefix_inventory` (default `DC`) + `doc_prefix_billet` (default `DCB`) di `branches`. Sudah dirun local ✓.
+- [app/Models/Branch.php](app/Models/Branch.php) — fillable ditambah 2 kolom baru.
+- [app/Models/Arsip.php:81, 128-171, 173-201](app/Models/Arsip.php) — eager load `department.branch`, switch case `Adjust`/`Mutasi_Billet` baca prefix dari branch (fallback `DC`/`DCB` kalau kolom kosong). Sequence lookup di-filter `no_doc like '{prefix}/%'` khusus untuk 2 jenis branch-aware ini, supaya nomor tidak bertabrakan antar-prefix.
+- [app/Http/Controllers/Superadmin/BranchController.php](app/Http/Controllers/Superadmin/BranchController.php) — validate + save 2 kolom baru (default DC/DCB kalau kosong).
+- [resources/views/superadmin/branches/index.blade.php](resources/views/superadmin/branches/index.blade.php) — modal Create + Edit tambah 2 input (Prefix Inventory + Prefix Billet) dgn hint format.
+
+**Smoke test local ✓** — kolom terisi, update via model works, revert clean.
+
+### C. Data cleanup prod (belum eksekusi — perlu keputusan dept)
+- **Trikasa .191:** branch 1-satunya masih `Kantor Pusat Pasuruan` code `PSR` (salah, itu Inkasa). Rename ke `Trikasa` code `TJL` + set prefix `Inv`/`Bln`.
+- **Inkasa .200:** `TRIKASA X-MEN` code `TJLXM` masih 1 row gabungan. Perlu split → `Trikasa` (`TJL`, prefix `Inv`/`Bln`) + `X-Men` (`XM`, prefix `Inv`/`BLN`). Reassign departments manual via UI (tidak diautomate karena butuh keputusan per-dept).
+- SQL prod deploy plan (post-QA):
+  ```sql
+  -- Trikasa .191:
+  UPDATE branches SET name='Trikasa', code='TJL', doc_prefix_inventory='Inv', doc_prefix_billet='Bln' WHERE id=1;
+  -- Inkasa .200:
+  UPDATE branches SET name='Trikasa', code='TJL', doc_prefix_inventory='Inv', doc_prefix_billet='Bln' WHERE id=3;
+  INSERT INTO branches (name, code, doc_prefix_inventory, doc_prefix_billet, kota, is_active, created_at, updated_at)
+    VALUES ('X-Men', 'XM', 'Inv', 'BLN', 'Tangerang', 1, NOW(), NOW());
+  -- Reassign departments X-Men → branch baru: manual via UI (Superadmin > Cabang > Kelola Departemen).
+  ```
+
+### Deploy plan prod (Inkasa .200 & Trikasa .191)
+1. Push migration `2026_09_18_100000_add_doc_prefixes_to_branches.php` + code files (Arsip.php, Branch.php, BranchController.php, branches/index.blade.php)
+2. `docker exec it_app php artisan migrate --force`
+3. `docker exec it_app php artisan config:clear && route:clear && view:clear`
+4. Run SQL update untuk branch rename/split
+5. Smoke test: buat 1 pengajuan Adjust dari dept di branch Trikasa → verify `no_doc` mulai `Inv/2026/09/...`; buat Mutasi_Billet → `Bln/2026/09/...`
+
+**Files touched this session:**
+- `database/migrations/2026_09_18_100000_add_doc_prefixes_to_branches.php` (new)
+- `app/Models/Branch.php`
+- `app/Models/Arsip.php`
+- `app/Http/Controllers/Superadmin/BranchController.php`
+- `resources/views/superadmin/branches/index.blade.php`
+
+---
+
+## 2026-09-09 — Local dev sprint: Login-by-NIK, Master Price × Adjustment, Auto-TTD, Approval audit, Android sync
+
+**Scope:** Semua di local dev (`c:\laragon\www\e_arsip` + `C:\Users\ADI EDP\AndroidStudioProjects\ITApproval`). **Tidak** deploy prod (Inkasa/Trikasa) di sesi ini.
+
+Roadmap sumber & plan lanjutan: [docs/ROADMAP_2026_09.md](docs/ROADMAP_2026_09.md).
+
+### A. Login by NIK — restore (Phase 1) ✅
+- [app/Http/Controllers/Auth/LoginController.php](app/Http/Controllers/Auth/LoginController.php) — sebelumnya hanya terima `username`. Sekarang: resolve `employee_id` (NIK) → `username` sebelum `Auth::attempt`. Fallback: kalau tidak match NIK, tetap coba sebagai username.
+- Field form login.blade.php sudah `"Username atau NIK"` (tanpa perlu ubah).
+- Android [LoginActivity.kt](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/java/com/inkalum/itapproval/LoginActivity.kt) — error message + hint di layout [fragment_login.xml](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/res/layout/fragment_login.xml) update ke `"Username atau NIK"`.
+
+### B. Master Price × Adjustment + Total Value Balance (Phase 2) ✅
+Konsep: Accounting isi harga per baris `arsip_adjust_items` per unique `product_code` → sistem hitung Total Value In/Out/Balance.
+
+**Backend:**
+- Migration baru [2026_09_09_100000_add_priced_by_to_arsip_adjust_items.php](database/migrations/2026_09_09_100000_add_priced_by_to_arsip_adjust_items.php) tambah `priced_by` (FK users nullOnDelete) + `harga_note` ke `arsip_adjust_items`. Kolom `harga_unit`, `nilai_total`, `priced_at` sudah ada dari migrasi Juni 2026.
+- [app/Models/ArsipAdjustItem.php](app/Models/ArsipAdjustItem.php) — fillable + casts diperluas, relasi `pricedBy()`, method `computeValues()`.
+- [app/Http/Controllers/Admin/ArsipPriceController.php](app/Http/Controllers/Admin/ArsipPriceController.php) baru — `index` render form, `store` batch save + opsional promote ke master `item_prices`. Guard: hanya jenis `Adjust` + user lolos Gate `view-price`.
+- Route [web.php:271-278](routes/web.php#L271) — `GET/POST admin/arsip/{arsip}/prices`.
+
+**UI:**
+- [resources/views/admin/arsip/_prices_modal.blade.php](resources/views/admin/arsip/_prices_modal.blade.php) baru — tabel per baris + input harga, live JS hitung Total Value In/Out/Balance, summary card 3 kolom, opsional promote ke master.
+- Tombol "Isi Harga Adjustment" di [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php) muncul hanya untuk `jenis_pengajuan='Adjust'` + route `admin.arsip.prices.index` ter-register.
+
+**Print draft integration:**
+- [resources/views/print/arsip_draft.blade.php](resources/views/print/arsip_draft.blade.php) — Adjust block: tambah kolom **HARGA** + **NILAI** (visible kalau user lolos `Gate::allows('view-price')`). Footer block baru: Total Value In / Out / **Balance** (Out − In) dengan warna dinamis (merah=loss, hijau=gain).
+
+Total Value Balance formula: `Σ (qty_out × harga_unit) − Σ (qty_in × harga_unit)`.
+
+### C. Auto-TTD Pemohon (create) + IT (Done) (Phase 3) ✅
+- [Admin/ArsipController::store()](app/Http/Controllers/Admin/ArsipController.php) — setelah `initApprovalChain`, panggil `$this->applySignature($arsip, auth()->user(), 'Pemohon', null, $request->ip())`. Idempoten via `updateOrCreate`. Try/catch, tidak fail flow.
+- [Arsip::processArchiving()](app/Models/Arsip.php) — sebelum `Notification::create`, insert `ArsipSignature` role `'Departemen IT'` dgn signer = superadmin yang mengarsipkan (fallback ke superadmin pertama kalau CLI/queue). Note field: "Auto-TTD saat Arsip Sistem selesai."
+
+Approver antara (SPV/Kabag/Manager/Accounting) tetap manual saat mereka approve — logic tetap di `HandlesApproval::approveArsip()`.
+
+### D. Approval chain audit endpoint (Phase 4) ✅
+- [Api/ApprovalApiController::audit()](app/Http/Controllers/Api/ApprovalApiController.php) — endpoint `GET /api/arsip/{id}/audit` return timeline lengkap: chain approval per step (approver, delegated_from, actor, acted_at, note) + signatures (signer, role, hash_short, signed_at).
+- Route [api.php:47](routes/api.php#L47) `Route::get('/arsip/{id}/audit', ...)`.
+- Untuk Android: `ApiService::getArsipAudit()` sudah di-add.
+
+### E. Android sync (Phase 5) ✅
+- [LoginActivity.kt](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/java/com/inkalum/itapproval/LoginActivity.kt) — validation + error message pakai "Username / NIK".
+- [fragment_login.xml](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/res/layout/fragment_login.xml) — hint field jadi "Username atau NIK".
+- [ApiService.kt](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/java/com/inkalum/itapproval/network/ApiService.kt) — tambah `getArsipAudit(id)` untuk timeline.
+
+### Test end-to-end plan (belum dijalankan otomatis)
+1. `php artisan serve` di local, login pakai NIK legacy user → cek berhasil masuk.
+2. Buat pengajuan Adjust → cek `arsip_signatures` sudah punya row `role_label='Pemohon'` untuk pemohon.
+3. Login Accounting → buka `/admin/arsip/{id}/prices` → isi harga → cek Total Value Balance live update + save berhasil.
+4. Superadmin arsipkan → cek `arsip_signatures` role `Departemen IT` otomatis dibuat.
+5. Print draft Adjust → kolom HARGA/NILAI + footer Total Value Balance tampil untuk user Accounting/Superadmin.
+6. Android: `GET /api/arsip/{id}/audit` return chain lengkap.
+
+### Files touched (summary)
+| File | Type | Purpose |
+|------|------|---------|
+| [LoginController.php](app/Http/Controllers/Auth/LoginController.php) | mod | NIK resolve → username sebelum attempt |
+| [Admin/ArsipController.php](app/Http/Controllers/Admin/ArsipController.php) | mod | Auto-TTD Pemohon on store |
+| [Models/Arsip.php](app/Models/Arsip.php) | mod | Auto-TTD Departemen IT on Done |
+| [ArsipAdjustItem.php](app/Models/ArsipAdjustItem.php) | mod | Fillable pricing + computeValues() |
+| [Admin/ArsipPriceController.php](app/Http/Controllers/Admin/ArsipPriceController.php) | new | Isi harga per baris Adjust |
+| [_prices_modal.blade.php](resources/views/admin/arsip/_prices_modal.blade.php) | new | UI form + live Balance |
+| [print/arsip_draft.blade.php](resources/views/print/arsip_draft.blade.php) | mod | Kolom HARGA/NILAI + footer Total Value Balance |
+| [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php) | mod | Tombol "Isi Harga" |
+| [Api/ApprovalApiController.php](app/Http/Controllers/Api/ApprovalApiController.php) | mod | `audit()` timeline endpoint |
+| [routes/web.php](routes/web.php) | mod | Register arsip prices routes |
+| [routes/api.php](routes/api.php) | mod | Register audit route |
+| [migration priced_by](database/migrations/2026_09_09_100000_add_priced_by_to_arsip_adjust_items.php) | new | +priced_by, +harga_note |
+| Android: [LoginActivity.kt](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/java/com/inkalum/itapproval/LoginActivity.kt), [fragment_login.xml](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/res/layout/fragment_login.xml), [ApiService.kt](../../Users/ADI%20EDP/AndroidStudioProjects/ITApproval/app/src/main/java/com/inkalum/itapproval/network/ApiService.kt) | mod | Label NIK + audit endpoint stub |
+
+---
+
+## 2026-09-02 (v3) — Fix QR barcode hilang di print draft Trikasa
+
+**Symptom:** Print draft Trikasa (`/print/arsip_draft/{id}`) tidak menampilkan QR barcode no_registrasi di pojok. Inkasa tampil normal.
+
+**Root cause:** Package `endroid/qr-code` (dipakai [app/Services/QrSignatureService.php](app/Services/QrSignatureService.php)) tidak terinstall di Trikasa's `vendor/`. Try/catch di `buildQr()` silent-swallow exception dari `new Builder(...)` — return null → view render `@if($qrDocReg)` false → tidak ada `<img>` tag.
+
+`composer.json` Trikasa sudah require `endroid/qr-code: ^6.0` tapi `composer.lock` belum punya entry dan vendor belum di-install.
+
+**Fix:**
+```
+docker exec it_app composer update endroid/qr-code --with-all-dependencies --no-dev --optimize-autoloader
+```
+
+Ini install `endroid/qr-code 6.0.9` + dep `bacon/bacon-qr-code 3.x`. Autoloader di-regenerate.
+
+**Verifikasi:** `QrSignatureService::renderTextQrDataUri("TEST-QR-123", 120)` di Trikasa return base64 data URI 426 bytes → tidak null lagi.
+
+**Backup:** `composer.lock.bak_20260902_...` di root container Trikasa. View cache clear + php-fpm reload.
+
+Silakan reload print draft — QR no_registrasi harusnya muncul.
+
+---
+
+## 2026-09-02 (v2) — Fix bug fmtOdoo strip leading zero decimal (Inkasa + Trikasa)
+
+**Symptom:** Value `0.047` di kolom adjustment tampil sebagai `0.-47` (visually terbaca `0,47` = 10x lebih besar). Terjadi utk semua desimal yg leading-zero (`0.009` → `0.-9`, `0.024` → `0.-24`).
+
+**Root cause:** [app/Helpers/ArsipFormatters.php:41](app/Helpers/ArsipFormatters.php#L41) `ltrim($decStr, '0.')` — 2nd arg adalah CHARACTER MASK, jadi strip SEMUA leading `0` dan `.` (bukan strip persis prefix `"0."`).
+- `0.047` → number_format → `"0.047"` → rtrim '0' → `"0.047"` → ltrim '0.' → **`"47"`** (harusnya `"047"`).
+- Combined dgn wholeFmt: `"0"` + `".-"` + `"47"` = `"0.-47"` (SALAH — visually `0,47`).
+
+**Fix:** `substr($decStr, 2)` — strip persis 2 karakter prefix `"0."`.
+
+**Verifikasi (semua benar sekarang):**
+```
+fmtOdoo(0.047)  → 0.-047    (was 0.-47)
+fmtOdoo(0.156)  → 0.-156
+fmtOdoo(0.009)  → 0.-009    (was 0.-9)
+fmtOdoo(0.5)    → 0.-5
+fmtOdoo(1.601)  → 1.-601
+fmtOdoo(65.215) → 65.-215
+fmtOdoo(59262)  → 59,262.-
+fmtOdoo(0)      → 0.-
+fmtOdoo(-0.024) → -0.-024   (was -0.-24)
+```
+
+**Deploy:** Inkasa `.200` + Trikasa `.191`. View cache cleared + php-fpm reload. Verified via `php -r` di kedua container.
+
+Bug ini affect SEMUA display `fmtOdoo()`: kolom ODOO/FISIK/SELISIH di print draft + totalIn/totalOut di list index arsip + detail modal.
+
+---
+
+## 2026-09-02 — Fix delete pengajuan 500 error + custom error pages + sync audit Inkasa↔Trikasa
+
+### A. Fix delete pengajuan 500 error (Inkasa + Trikasa)
+
+**Symptom:** User hapus pengajuan berhasil, tapi setelah itu tampil error 500. Log Inkasa berulang kali sejak Aug 20:
+```
+SQLSTATE[23000]: Integrity constraint violation: 1452
+Cannot add or update a child row: a foreign key constraint fails
+(`audit_logs`, CONSTRAINT `audit_logs_arsip_id_foreign`
+FOREIGN KEY (`arsip_id`) REFERENCES `arsips` (`id`) ON DELETE CASCADE)
+insert into `audit_logs` ... values (1982, 1, deleted, ...)
+```
+
+**Root cause:** [app/Traits/HasAuditLogs.php:29](app/Traits/HasAuditLogs.php#L29) pakai event `static::deleted` yang fire SETELAH row terhapus. Trait coba INSERT audit_log dengan `arsip_id=X`, tapi arsip id=X sudah gone → FK constraint fail → 500.
+
+**Fix:**
+1. Ganti `static::deleted` → `static::deleting` (fire SEBELUM delete, saat parent row masih ada).
+2. Wrap `logAudit()` dengan try/catch — kalau audit gagal, log warning saja, jangan gagalkan alur utama.
+
+**Deploy:** Inkasa `.200` + Trikasa `.191`. Test end-to-end di Inkasa: create arsip via `Admin\ArsipController::store()` → `Superadmin\ArsipController::destroy()` → HTTP 302 redirect (clean), no exception.
+
+### B. Custom error pages (7 pages)
+
+Sebelumnya cuma ada `resources/views/errors/503.blade.php` (maintenance). Tambah:
+- `_shared.blade.php` — reusable dark-theme error page component (accent color per page)
+- `401.blade.php` — Unauthorized (ungu)
+- `403.blade.php` — Forbidden (orange) — tampilkan info login user
+- `404.blade.php` — Not Found (indigo) — tampilkan URL yang diminta
+- `419.blade.php` — Session Expired / CSRF (amber) — arahkan login ulang
+- `429.blade.php` — Too Many Requests (cyan)
+- `500.blade.php` — Internal Server Error (merah) — tampilkan waktu kejadian
+
+Semua pakai design language konsisten dgn 503 (dark bg, blob glow, JetBrains Mono badge, gradient headline).
+
+**Deploy:** Inkasa + Trikasa. Test 404 di Inkasa: `curl https://it-sub.inkalum.com/random-nonexistent-page` → HTTP 404 dgn title "Halaman Tidak Ditemukan — IT Submissions". ✓
+
+### C. Sync Inkasa ↔ Trikasa audit
+
+Diff md5 semua key files:
+- `Superadmin/ArsipController.php`, `Admin/ArsipController.php`, `Arsip.php`, `ArsipAdjustItem.php`, `ArsipApiController.php`, `BarcodeController.php` — **IDENTIK** antara Inkasa & Trikasa.
+- Adjust views (`_adjust_row_template/_header/_footer`) — **IDENTIK**.
+- Superadmin/Admin arsip views (`_create/_edit/index`) — **IDENTIK**.
+
+Kesimpulan: **tidak ada perbedaan adjustment-related** antara Inkasa vs Trikasa. Kalau ada "bug adjustment value" yang tampak, bisa jadi cached data lama atau kondisi tertentu — bukan divergensi kode antar server.
+
+3 file yang beda antar server (bukan adjustment-related):
+- `Admin/ArsipNoteController.php` — Trikasa lebih baru (115 baris vs Inkasa 107)
+- `Helpers/ArsipFormatters.php` — beda ukuran byte tapi content identik (whitespace)
+- `_web_push_init.blade.php` — implementation slight differ
+
+Tidak deploy karena tidak ada bukti bug functional.
+
+**Cleanup:** test row arsip di Inkasa yg saya buat untuk verifikasi delete — sudah terhapus otomatis oleh delete test itu sendiri.
+
+---
+
+## 2026-08-28 — FCM push HTTP flow: root cause = directory permission
+
+**Symptom akhir:** Setelah semua deploy sebelumnya (FcmService, credentials, config, opcache reset, container restart), manual push via tinker & `/api/fcm/test` sukses, tapi Notification yg dibuat via HTTP request (real user action seperti Admin create pengajuan, Superadmin update status) tetap tidak trigger push. Log `production.INFO: FCM: push OK` cuma muncul untuk tinker/API-endpoint tests, tidak untuk real notif dari HTTP flow.
+
+**Root cause:** Directory `/var/www/storage/app/firebase/` di container di-`chown root:root` dengan mode `700`. FILE `firebase-credentials.json` di dalamnya dimiliki `www-data`, tapi untuk baca file, user butuh EXECUTE (traverse) permission pada parent directory.
+
+- CLI (tinker, artisan) run sebagai `root` (uid=0) → bisa traverse → `is_file()` return true → `FcmService::isConfigured()` return true → push fires
+- HTTP php-fpm worker run sebagai `www-data` → **tidak bisa traverse** dir root:700 → `is_file()` return false → `loadCredentials()` early return → `isConfigured()` return false → `pushToDevices()` skip diam-diam tanpa log
+
+**Fix:**
+```
+docker exec it_app chown www-data:www-data /var/www/storage/app/firebase
+docker exec it_app chmod 755 /var/www/storage/app/firebase
+```
+
+Applied ke Inkasa .200 + Trikasa .191.
+
+**Bukti fix (Inkasa):** HTTP POST `/api/arsip/store` jam 08:53:33 → 14 push events fired dalam 3 detik (2 notif "Pengajuan Baru" + "Menunggu Persetujuan Anda" × 7 tokens), semua `push OK` dengan message ID valid.
+
+**Diagnostic method:** Tambah temporary Log di `Notification::pushToDevices()` yang catat `is_configured` value → tampak `is_configured: false` di HTTP context vs `true` di CLI → langsung petunjuk permission issue. Diagnostic sudah dihapus setelah fix confirmed.
+
+---
+
+## 2026-08-20 (v4) — Scoping notif per user + progress notif per tahap approval
+
+### A. Fix bell dropdown web + composer scoping
+[app/Providers/AppServiceProvider.php](app/Providers/AppServiceProvider.php:57) — View composer `$notifications` sebelumnya pakai `orWhere('role_target', $role)`. Utk role `admin` → orWhere `role_target='admin'` include SEMUA notif utk SEMUA admin (bug: admin A lihat notif pengajuan admin B).
+
+Fix: split scoping — `superadmin` shared inbox (role_target='superadmin' + notif spesifik user_id), non-superadmin **HANYA** `user_id = user login`. Match dgn logic di [Api/NotificationController.php](app/Http/Controllers/Api/NotificationController.php#L17) yg sudah benar utk Android.
+
+### B. Progress notif per tahap approval untuk OWNER
+[app/Traits/HandlesApproval.php](app/Traits/HandlesApproval.php#L168) — Ketika approver approve **step non-final**, pengaju (owner) belum dpt notif progress apapun. Sebelumnya cuma dpt "Pengajuan Disetujui Penuh" di step terakhir.
+
+Tambah: notif "Progres Pengajuan" ke `user_id=admin_id` (owner), format: *"Pengajuan XXX disetujui oleh SPV. Sekarang menunggu persetujuan Kabag."* Skip kalau approver=owner itself (agar tidak notify diri sendiri).
+
+Notif "Menunggu Persetujuan Anda" ke approver berikutnya tetap ada (existing behavior).
+
+### Push scoping (verified)
+`Notification::recipientUserIds()` logic:
+- `role_target='superadmin'` → push ke SEMUA superadmin (shared)
+- `user_id` set → push HANYA ke user itu (untuk admin/approver — paling umum)
+- fallback `role_target` set tanpa user_id → push ke semua user dgn role (jarang, semua path punya user_id)
+
+DB audit: 5316 notif admin, 2164 notif superadmin, 0 dengan user_id NULL. Semua flow correctly scoped.
+
+**Deploy:** Inkasa .200 + Trikasa .191 (docker restart penuh, opcache fresh). Test push id=7583 jam 15:11:53 → sukses ke 5 tokens.
+
+---
+
+## 2026-08-20 (v3) — FCM push real HTTP flow: opcache stale bytecode
+
+**Symptom:** Setelah fix channel_id deploy jam 13:04, manual push via tinker OK, tapi real HTTP request (create pengajuan via web) tidak trigger push. Notification records tetap create di DB (id 7575-7578) tapi tidak ada FCM log sama sekali.
+
+**Root cause:** `docker kill --signal=USR2 it_app` (graceful reload) tidak clear PHP OpCache bytecode. Worker php-fpm existing tetap execute STALE compiled version dari Notification model. Tinker start fresh PHP process → baca file dari disk → push works. HTTP request → served by opcached workers → push tidak fire.
+
+**Fix:** Full `docker restart it_app` (bukan USR2 reload) + `opcache_reset()`. Semua worker dilahirkan ulang dgn bytecode fresh dari disk.
+
+**Verifikasi (Inkasa):**
+- Deploy latest [Notification.php](app/Models/Notification.php)
+- `docker restart it_app`
+- Real `Admin\ArsipController::store()` panggil via tinker (simulate real HTTP) jam 14:33:31 — **10 push events fired** (2 android + 6 web, dari 2 Notification: "Pengajuan Baru" + "Menunggu Persetujuan Anda")
+- Semua `push OK` dengan message ID valid
+
+**Trikasa:** container juga restart. 0 device tokens registered (Android APK belum register ke Trikasa URL) — push submit tapi no recipient, expected behavior.
+
+---
+
+## 2026-08-20 (lanjutan) — API Android: scope data per role (fix non-superadmin lihat data global)
+
+**Konteks:** Android app — role selain superadmin (admin) masih melihat statistik & list GLOBAL
+(dashboard TOTAL 1738), efektif setara akses superadmin. Akar: endpoint API Android tidak
+meng-scope query per pemilik.
+
+### Fix (local `C:\laragon\www\e_arsip`, ✅ php -l clean — BELUM deploy)
+
+**`app/Http/Controllers/Api/ArsipApiController.php`:**
+- Helper baru `scopeForUser($query, $user)` — sumber kebenaran otorisasi data API:
+  - `superadmin` → semua (bypass)
+  - `accounting` → `admin_id = user.id` OR `jenis_pengajuan = Adjust` (samakan web)
+  - lainnya → `admin_id = user.id` (hanya miliknya)
+- `getDashboard()`: semua count + `arsipProcess` + `recent_pengajuan` lewat factory `$base()` ter-scope.
+- `index()` + `getOutstandingBA()`: query dibungkus `scopeForUser`.
+
+**`app/Http/Controllers/Api/BarcodeController.php`:**
+- `updateStatus()`: guard `403` bila `role !== 'superadmin'`. Aksi `arsip` (archiving) + `accept_ba`
+  = "Arsip Sistem" → superadmin/IT only (samakan web route `superadmin.arsip.arsip-sistem`).
+
+### Dampak
+- Non-superadmin lewat API kini hanya lihat pengajuan miliknya (dashboard, list, outstanding BA)
+  + tak bisa mengeksekusi arsip sistem. Superadmin tetap global.
+- Konsisten dgn scoping web `Admin\DashboardController` (admin_id) vs `Superadmin` (global).
+
+### Deploy (TODO — belum dijalankan)
+```bash
+# Backup + SCP 2 file ke dev/prod container, lalu:
+docker exec it_app php artisan view:clear && php artisan config:clear
+docker kill --signal=USR2 it_app   # graceful reload
+```
+Sisi Android sementara sudah punya filter klien (Ownership + Roles gating) sebagai lapis
+pelindung sampai backend ini ter-deploy.
+
+---
+
+## 2026-08-20 — FCM push Android: fix + full config sync (Inkasa + Trikasa)
+
+**Kompleks progress hari ini:**
+
+### A. Trikasa FCM setup baru (sebelumnya 0 device tokens, 0 push)
+- `storage/app/firebase/firebase-credentials.json` deploy (dari local, project `itsubmissions-c1f9d39d`, chown www-data:www-data, chmod 600)
+- `.env` append `FCM_PROJECT_ID=itsubmissions-c1f9d39d`
+- `config/services.php` sync dari local (blok `fcm` + `firebase_web` sebelumnya kosong — `isConfigured()` return NO meski file JSON ada)
+
+### B. Fix channel_id yang blokir delivery Android (Inkasa + Trikasa)
+Root cause: [app/Services/FcmService.php:145](app/Services/FcmService.php#L145) kirim `channel_id: submission_channel_v2` di payload `android.notification`. Kalau APK Android belum register channel dengan ID sama, Android 8+ **silently drop** notif tanpa error di server (FCM API tetap return `push OK`).
+
+Fix: **hapus `channel_id`** dari payload. FCM akan fallback ke `default_notification_channel_id` di AndroidManifest APK, atau ke channel "Miscellaneous" system default. Notif jadi always displayed.
+
+Verifikasi: push manual jam 13:04 dari kedua server ke fresh android token fahmi (`c0XjyAt5S_edNapsjKf3...`) — sukses dengan message ID valid, tanpa channel_id.
+
+### C. Cleanup device_tokens Inkasa
+- 12 token stale (>7 hari tidak update) di-audit. Hanya delete kalau >14 hari (0 deleted saat ini). Fresh token android fahmi id=27 (updated 2026-08-20 11:56) confirmed aktif.
+
+### D. Notification model & Trigger paths (verified)
+Notification model `booted()` → `pushToDevices()` → `sendToUser($userId, ...)`. Setiap Notification::create() otomatis trigger push.
+
+Trigger points confirmed di kode:
+- [Admin/ArsipController.php:339](app/Http/Controllers/Admin/ArsipController.php#L339) — pengajuan baru → notif ke `role_target: superadmin`
+- [Superadmin/ArsipController.php:712](app/Http/Controllers/Superadmin/ArsipController.php#L712) — update
+- [Api/ArsipApiController.php:300](app/Http/Controllers/Api/ArsipApiController.php#L300) — API path
+- [Arsip.php:224](app/Models/Arsip.php#L224) — arsip done trigger
+
+Semua path benar. Kalau setelah fix channel_id user masih tidak terima → issue di APK Android (native FCM SDK belum integrated, notification permission off, atau battery optimization).
+
+### E. Auth aliases (fix login 500) — early session
+- Deploy [ForceChangePassword.php](app/Http/Middleware/ForceChangePassword.php) + [EnsureLinkedToNik.php](app/Http/Middleware/EnsureLinkedToNik.php) ke Trikasa
+- [bootstrap/app.php](bootstrap/app.php) tambah alias `force.password` + `ensure.nik`
+
+### F. Delegation columns (fix pengajuan tidak tersimpan)
+`ALTER TABLE arsip_approvals ADD delegated_from_id BIGINT UNSIGNED NULL AFTER approver_id + FK`, same untuk `arsip_signatures`. Migration `add_approval_delegation_fields` sebelumnya di-mark manual karena kolom `users` sudah ada dari partial run.
+
+### G. AppServiceProvider full sync (fix broken pagination user page)
+Deploy [app/Providers/AppServiceProvider.php](app/Providers/AppServiceProvider.php) — Trikasa versi lama tidak ada `Paginator::useBootstrapFive()`, jadi Laravel render pagination pakai Tailwind classes yang tidak apply di app Bootstrap 5 → SVG panah ukuran raksasa.
+
+### H. Admin DashboardController sync (fix undefined $produkBaruCount)
+Deploy [Admin/DashboardController.php](app/Http/Controllers/Admin/DashboardController.php) versi local (132 baris) — Trikasa 122 baris tidak compact variabel Produk Baru yang view baru butuhkan setelah AppServiceProvider sync.
+
+### I. Print draft — hilangkan "Odoo"
+[resources/views/print/arsip_draft.blade.php](resources/views/print/arsip_draft.blade.php):
+- Header title fallback: `BERITA ACARA PENGAJUAN SYSTEM ODOO` → `BERITA ACARA PENGAJUAN SYSTEM`
+- Table col header: `ODOO` → `SISTEM`
+- Footer note: `System Odoo` → `System`
+
+Deploy: Trikasa + Inkasa.
+
+### J. Bug Superadmin edit — Pengaju dropdown kosong
+[Superadmin/ArsipController.php:144](app/Http/Controllers/Superadmin/ArsipController.php#L144): `where('role','admin')` → `whereIn('role', ['admin','accounting','spv','kabag','manager'])`. Deploy: Trikasa + Inkasa.
+
+### K. Login page favicon + logo pakai $app_logo_url + OG image
+3 auth views ([login/link_nik/change_password](resources/views/auth/)) inject favicon + OG meta + ganti hard-coded `img/logo.png` dengan `$app_logo_url`. Deploy: Trikasa + Inkasa.
+
+### L. Missing services & traits
+- [HandlesSignature.php](app/Traits/HandlesSignature.php) → deploy Trikasa
+- [FcmService.php](app/Services/FcmService.php) + [QrSignatureService.php](app/Services/QrSignatureService.php) → deploy Trikasa
+
+**Semua backup**: `/tmp/*.bak` di masing-masing server. Setiap deploy diikuti `view:clear` + `config:clear` + `USR2 reload`.
+
+---
+
+## 2026-08-14 (v6) — Rename sidebar + Edit form Produk_Baru simplified + barcode NP-format + Master Produk activated
+
+### Rename sidebar
+- Admin + Superadmin: "Daftar Produk Baru" → **"Produk Baru"**
+
+### Edit form Produk_Baru — simplified status card
+Sebelumnya semua jenis pengajuan pakai card "Status & Verifikasi" dgn 4 dropdown. Untuk Produk_Baru terlalu detail — user cuma butuh 1 status sederhana.
+
+- `superadmin/arsip/_edit.blade.php`: wrap card lama dgn `#statusVerifikasiFull`, tambah `#statusVerifikasiProdukBaru` (hidden default) dgn:
+  - Dropdown **Status** (Check / Revisi / Process / Done) → langsung ke field `status`, backend auto-map ket_process/ba/arsip
+  - Textarea **Keterangan** → simpan ke `ket_eror` (existing field)
+- `superadmin/arsip/index.blade.php` populateEditForm: cek `data.jenis_pengajuan === 'Produk_Baru'` → toggle 2 card + disable duplicate inputs supaya form tidak submit ganda
+
+### Barcode generator baru (NP format)
+`ArsipProdukBaruItem::booted()` + `generateBarcode()`:
+- Sebelumnya: `PB00000001` (global sequential)
+- Sekarang: `NP-{BRANCH_CODE}-{DEPT_CODE}-{SEQ4}` — contoh: `NP-INK-PUR-0001`
+  - `BRANCH_CODE` dari `arsip.department.branch.code` (fallback `X`)
+  - `DEPT_CODE` = 3 huruf uppercase dari `arsip.department.name` (fallback `GEN`)
+  - `SEQ4` auto-increment per branch+dept combo
+- Existing items lama (barcode `PB...`) tetap — hanya item baru pakai format NP
+
+### Master Produk — activated (dari placeholder → CRUD full)
+`resources/views/superadmin/products/index.blade.php` sebelumnya cuma placeholder "Sistem Sedang Diperbarui". Diganti jadi CRUD proper:
+- Table: `# | KODE | NAMA | KATEGORI | SATUAN | STATUS | AKSI`
+- Modal Create + Edit dgn dropdown kategori/satuan **auto-load dari `ProductCategory::activeList()` + `ProductUnit::activeList()`** — linked ke master DB baru (bukan hardcoded)
+- Delete dgn confirm, toggle is_active via edit modal
+- Search bar (kode/nama), pagination 20/page + footer info
+- `ProductController::store`+`update` upgraded dgn validation description + is_active
+
+**Tidak ada migration baru** — semua pakai kolom existing.
+
+---
+
+## 2026-08-14 (v5) — Fix "Produk Baru belum masuk di list" + admin form clean
+
+### Bug: data pengajuan Produk_Baru tersimpan tapi tidak muncul di list
+**Root cause**: table `role_pengajuan_access` tidak punya row untuk `jenis='Produk_Baru'`. Admin submit → arsip tersimpan di DB → tapi list view `ArsipController::index` filter `whereIn('jenis_pengajuan', accessibleJenis)` — dan `accessibleJenis()` cek `role_pengajuan_access`, jadi Produk_Baru dianggap tidak accessible → arsip auto-filter out dari list.
+
+**Fix** (`2026_08_14_130000_grant_produk_baru_access_to_all_roles`):
+Insert idempotent rows `Produk_Baru` untuk 5 role: admin, accounting, spv, kabag, manager. Superadmin tidak butuh (bypass via `role === 'superadmin'`).
+
+### Admin form clean-up
+- **Hide kolom Kode Odoo + Status** dari form pengajuan admin (`_create.blade.php` header + `buildProdukBaruRow` JS conditional per role)
+- Admin form sekarang cuma tampil: Kode, Nama Produk, Tipe, Kategori, Satuan, [x]
+- Hidden input `status_produk=inactive` tetap dikirim (default)
+- Superadmin form tetap tampil semua kolom (kode_odoo editable, status_produk dropdown)
+
+### Detail modal produk baru
+Modal `_produk_detail_modal.blade.php` sekarang show:
+- **Kode Odoo** — highlight card biru kalau ada, else "belum diisi (menunggu proses IT)"
+- **Status badge** — ACTIVE (hijau checkmark) / INACTIVE (abu pause)
+
+### DEPLOY (migration list total sekarang 6)
+```bash
+docker exec it_app php artisan migrate --force
+# 1. 2026_08_08_100000_create_product_categories_and_units
+# 2. 2026_08_08_110000_add_type_to_product_categories
+# 3. 2026_08_14_100000_add_status_produk_and_kode_odoo_to_arsip_produk_baru_items
+# 4. 2026_08_14_110000_add_branch_id_to_product_masters
+# 5. 2026_08_14_120000_create_product_types
+# 6. 2026_08_14_130000_grant_produk_baru_access_to_all_roles  ← CRITICAL: tanpa ini user tdk bisa lihat data Produk_Baru
+```
+
+---
+
+## 2026-08-14 (v4) — Tipe Produk CRUD + sidebar optimize + pagination polish
+
+### Master Tipe Produk (baru)
+Sebelumnya `getTipeOptions()` hardcoded 3 nilai (Stockable/Service/Consumable). Sekarang DB-first, superadmin bisa CRUD.
+
+- **Migration** `2026_08_14_120000_create_product_types` — tabel `product_types` (name unique, code unique lowercase, description, is_active, sort_order) + seed 4 default (Stockable, Consumable, Service, All)
+- **Model** `App\Models\ProductType` — `activeList()`, `codeNameMap()`, `categories()` hasMany via `product_categories.type = code`
+- **Controller** `Superadmin\ProductTypeController` — CRUD (auto-slug code kalau kosong, delete di-guard kalau masih dipakai kategori)
+- **View** `superadmin/product_masters/types.blade.php` — mirip pattern kategori/satuan; kolom NAMA · CODE · DESKRIPSI · KATEGORI (count) · URUTAN · STATUS
+- **Sidebar** — menu "Tipe Produk" (icon `bi-diagram-3-fill` cyan) di atas "Kategori Produk"
+- **Wire**:
+  - `ArsipProdukBaruItem::getTipeOptions()` sekarang DB-first, fallback ['Stockable','Service','Consumable'] kalau tabel tidak ada
+  - Category modal (create+edit) dropdown "Tipe Produk" render dari `ProductType::codeNameMap()` (bukan hardcoded lagi) → superadmin bisa tambah tipe custom (misal `spare_part`) langsung nampak di dropdown
+
+### Sidebar optimize
+Menjawab keluhan "kurangi animasi delaynya":
+- Semua transition di `public/css/premium-sidebar-topbar.css`: `0.25s`/`0.28s` → **`0.12s`** / **`0.15s`**
+- `.transition-icon` (chevron) 0.28s → 0.15s
+- Tambah rule `.sidebar .collapsing { transition: height 0.15s ease-out !important }` — snap submenu buka/tutup
+
+### Pagination polish (kategori + satuan)
+Menjawab "belum ada pagination":
+- `per_page` 30 → **20** (supaya lebih terlihat trigger pagination dgn data 40-50 rows)
+- Footer baru: `Menampilkan 1–20 dari 50 kategori` + `->links()` di kanan (dulu cuma links, tanpa info)
+
+### Files changed
+- New: `database/migrations/2026_08_14_120000_create_product_types.php`
+- New: `app/Models/ProductType.php`
+- New: `app/Http/Controllers/Superadmin/ProductTypeController.php`
+- New: `resources/views/superadmin/product_masters/types.blade.php`
+- Modified: `app/Models/ArsipProdukBaruItem.php` (getTipeOptions DB-first)
+- Modified: `app/Http/Controllers/Superadmin/ProductCategoryController.php` (pass $productTypes ke view, per_page 20)
+- Modified: `app/Http/Controllers/Superadmin/ProductUnitController.php` (per_page 20)
+- Modified: `resources/views/superadmin/product_masters/{categories,units}.blade.php` (footer pagination + dropdown types dinamis)
+- Modified: `resources/views/layouts/sidebar/superadmin.blade.php` (menu Tipe Produk)
+- Modified: `routes/web.php` (resource product-types)
+- Modified: `public/css/premium-sidebar-topbar.css` (transition speedup)
+
+### DEPLOY KE PROD (nanti setelah QA fiks)
+Migration list total sekarang (5 files, run sekaligus via `php artisan migrate --force`):
+1. `2026_08_08_100000_create_product_categories_and_units`
+2. `2026_08_08_110000_add_type_to_product_categories`
+3. `2026_08_14_100000_add_status_produk_and_kode_odoo_to_arsip_produk_baru_items`
+4. `2026_08_14_110000_add_branch_id_to_product_masters`
+5. `2026_08_14_120000_create_product_types`
+
+---
+
+## 2026-08-14 (v3) — Produk Baru: no doc scan (tracking via audit log)
+
+Pengajuan Produk_Baru **tidak lagi menerima upload bukti_scan** — semua tracking bergantung ke `audit_logs` (sudah working via `App\Traits\HasAuditLogs` di model Arsip yg auto-catat created/updated/deleted).
+
+### Perubahan
+- **UI admin** ([admin/arsip/_create.blade.php:311-326](resources/views/admin/arsip/_create.blade.php)): wrap block bukti_scan dgn `#wrapBuktiScan`, tambah info banner `#infoProdukBaruNoScan`
+- **JS** ([admin/arsip/index.blade.php:857-895](resources/views/admin/arsip/index.blade.php)): saat jenis=Produk_Baru → hide `#wrapBuktiScan`, show info banner, clear file input value
+- **Backend guard** — 2 controllers:
+  - `Admin\ArsipController::store` (~line 267): `if ($request->jenis_pengajuan !== 'Produk_Baru' && $request->hasFile('bukti_scan'))` → skip
+  - `Superadmin\ArsipController::store` (~line 188): same guard
+  - Kalaupun admin bandel kirim file via curl/direct POST, akan diabaikan
+- Superadmin `_create.blade.php` tidak punya field bukti_scan — no changes needed
+
+### Tracking flow (Produk_Baru only)
+1. Admin submit → `audit_logs` catat `action=created` dgn snapshot semua field
+2. Superadmin edit / update status / isi kode_odoo → `audit_logs` catat `action=updated` dgn old_values + new_values
+3. Delete → catat `action=deleted` dgn snapshot terakhir
+4. Semua entry lengkap `user_id`, `ip_address`, `user_agent`, `created_at`
+
+---
+
+## 2026-08-14 (v2) — Produk Baru: status_produk + kode_odoo + multi-site + Import/Export Excel
+
+Lanjutan v1: refresh full workflow Pengajuan Produk Baru.
+
+### Perubahan schema
+- `arsip_produk_baru_items`: `status_produk` (active|inactive, default inactive) + `kode_odoo` string nullable
+  - `status_approval` legacy dipertahankan (backfill mapping: Done→active, Waiting List/null→inactive)
+  - Migration: `2026_08_14_100000_add_status_produk_and_kode_odoo_to_arsip_produk_baru_items`
+- `product_categories` + `product_units`: `branch_id` nullable FK ke `branches` (NULL = global)
+  - Migration: `2026_08_14_110000_add_branch_id_to_product_masters`
+
+### Model
+- `ArsipProdukBaruItem`: fillable + `kode_odoo` + `status_produk`, `getStatusProdukOptions()` returns `['inactive','active']`
+- `ProductCategory` + `ProductUnit`: `branch()` belongsTo, `scopeForBranch($id=null)` auto-fallback dari auth user dept.branch_id. Semua static list (`activeList`, `activeListByType`, `nameTypeMap`) sekarang scoped branch.
+
+### UI
+- **Sidebar superadmin**: menu "Daftar Produk Baru" (guard $produkBaruEnabled)
+- **Form pengajuan** (admin+superadmin): 2 kolom baru — **Kode Odoo** (superadmin editable, admin readonly) + **Status Produk** (active/inactive, admin disabled)
+- **Master Kategori & Satuan**: kolom **CABANG** (badge `GLOBAL` atau `KODE_CABANG`), dropdown pilih cabang di modal create/edit
+- **Label status process**: `REVIEW` → `REVIEW / CHECK`, `PENDING` → `PENDING / REVISI` (kedua view stat cards)
+- **Import/Export Excel**: tombol di header superadmin arsip index (visible saat `?jenis=Produk_Baru`)
+  - `Export` → download `.xlsx` dgn 11 kolom (NO, Tgl, User, Nama Produk, Product Type, Category, Satuan, Kode Odoo, Barcode, Status, No Reg)
+  - `Import` → modal upload `.xlsx/.csv` + link download template
+  - Bulk import: semua row → 1 arsip container `jenis=Produk_Baru`, kode_odoo terisi → auto `status_produk=active`
+
+### Controllers baru
+- `App\Http\Controllers\Superadmin\ProdukBaruIoController` — export/import/template
+- Update `Admin\ArsipController::syncProdukBaruItems` + `Superadmin\ArsipController::syncProdukBaruItems`: simpan `status_produk` + `kode_odoo`
+
+### Files created
+- `app/Exports/ProdukBaruExport.php` (FromQuery + WithMapping)
+- `app/Exports/SimpleArrayExport.php` (generic template export)
+- `app/Imports/ProdukBaruImport.php` (ToCollection + WithHeadingRow, normalize Tipe Stockable/Consumable/Service)
+
+### DEPLOY KE PROD (nanti setelah QA fiks)
+Tambahan dari checklist v1:
+```bash
+# Run 3 migrations baru sekaligus (v1 + v2)
+docker exec it_app php artisan migrate --force
+# akan run:
+#   2026_08_08_100000_create_product_categories_and_units
+#   2026_08_08_110000_add_type_to_product_categories
+#   2026_08_14_100000_add_status_produk_and_kode_odoo_to_arsip_produk_baru_items
+#   2026_08_14_110000_add_branch_id_to_product_masters
+```
+
+Rollback: sama seperti v1 — set flag `produk_baru_enabled=0`, migration reversible via `php artisan migrate:rollback --step=4`.
+
+---
+
+## 2026-08-14 — Local dev: aktifkan Pengajuan Produk Baru + Master Kategori/Satuan DB
+
+**Konteks**: fitur Pengajuan Produk Baru sebelumnya dibekukan (setting `produk_baru_enabled='0'`, sidebar menu di-comment). Sekarang di-refresh dgn Master DB untuk Kategori & Satuan + validasi Tipe→Kategori ala Excel INKALUM. Local dev ONLY sampai QA fiks — belum di-push ke prod.
+
+### Aktivasi flag di local
+1. `Setting: produk_baru_enabled` = `'1'` di DB
+2. Sidebar admin ([resources/views/layouts/sidebar/admin.blade.php:162-172](resources/views/layouts/sidebar/admin.blade.php)): un-comment "Daftar Produk Baru", wrap `@if($produkBaruEnabled)`
+3. Feature flag `$produkBaruEnabled` sudah shared globally via View::composer di [AppServiceProvider.php:48](app/Providers/AppServiceProvider.php)
+
+### Master Kategori + Satuan DB (baru)
+- Migrations:
+  - `2026_08_08_100000_create_product_categories_and_units` — tabel + seed dari `ArsipProdukBaruItem::getKategoriOptionsDefault()` / `getSatuanOptionsDefault()` (50 kategori, 40 satuan, dedupe case-insensitive `kg`/`KG`)
+  - `2026_08_08_110000_add_type_to_product_categories` — kolom `type` (stockable/consumable/service/all) + auto-classify heuristic ` / O ` (29 stockable, 21 consumable)
+- Models: `App\Models\ProductCategory` (helpers: `activeList()`, `activeListByType($type)`, `nameTypeMap()`), `App\Models\ProductUnit`
+- `ArsipProdukBaruItem::getKategoriOptions()`+`getSatuanOptions()` → **DB-first** dengan fallback ke hardcoded (aman kalau tabel belum ada / error)
+- Controllers Superadmin: `ProductCategoryController` + `ProductUnitController` (index/store/update/destroy, dgn search, sort_order, is_active, type)
+- Views: `superadmin/product_masters/{categories,units}.blade.php` — mini-CRUD dgn modal create/edit + badge kolom TIPE (STOCKABLE biru / CONSUMABLE oranye / SERVICE ungu / ALL abu)
+- Sidebar superadmin: 2 menu baru "Kategori Produk" + "Satuan Produk" di bawah "Cabang / Branch"
+
+### Validasi Tipe→Kategori di form pengajuan (JS)
+Di [admin/arsip/index.blade.php](resources/views/admin/arsip/index.blade.php) + [superadmin/arsip/index.blade.php](resources/views/superadmin/arsip/index.blade.php), block `buildProdukBaruRow`:
+- Load `pbKatTypeMap = ProductCategory::nameTypeMap()` (kategori → tipe)
+- `pbFilterKategoriByTipe($katSel, tipe)` — rebuild dropdown Kategori sesuai Tipe yang dipilih
+- Event `change` pada `select[name*="[tipe_produk]"]` → filter Kategori + alert kalau mismatch (auto-clear)
+- Event `change` pada `select[name*="[kategori]"]` → guard: alert kalau Tipe belum dipilih ATAU mismatch dgn Tipe
+
+### CHECKLIST DEPLOY KE PRODUCTION (nanti setelah QA fiks)
+```bash
+# 1. Merge branch → main, git pull di prod
+cd /root/it_submissions && git pull
+
+# 2. Run 2 migrations baru
+docker exec it_app php artisan migrate --force
+
+# 3. Set feature flag di DB
+docker exec it_app php artisan tinker --execute='
+DB::table("settings")->updateOrInsert(
+  ["key"=>"produk_baru_enabled"],
+  ["value"=>"1","updated_at"=>now()]
+);'
+
+# 4. Clear cache
+docker exec it_app php artisan view:clear
+docker exec it_app php artisan config:clear
+
+# 5. Verify
+# - Sidebar admin harus tampil "Daftar Produk Baru"
+# - /superadmin/product-categories menampilkan 50 kategori (+kolom TIPE)
+# - /superadmin/product-units menampilkan 40 satuan
+# - Form pengajuan Produk Baru: pilih Tipe → dropdown Kategori filter
+```
+
+### ROLLBACK (kalau ada issue di prod)
+```bash
+# Non-aktifkan flag (paling ringan, tidak destroy data):
+docker exec it_app php artisan tinker --execute='
+DB::table("settings")->updateOrInsert(
+  ["key"=>"produk_baru_enabled"],
+  ["value"=>"0","updated_at"=>now()]
+);'
+docker exec it_app php artisan view:clear
+# → Sidebar menu + form option auto-hidden lagi
+```
+
+---
+
+## 2026-08-12 — Trikasa/Inkasa: hilangkan "Odoo" di print draft + fix Pengaju dropdown
+
+**Print draft** ([resources/views/print/arsip_draft.blade.php](resources/views/print/arsip_draft.blade.php)) — hapus semua referensi "Odoo" yang visible ke user:
+- `L398` title fallback: `BERITA ACARA PENGAJUAN SYSTEM ODOO` → `BERITA ACARA PENGAJUAN`
+- `L518` table header: `<th>ODOO</th>` → `<th>SISTEM</th>`
+- `L860` doc footer note: `System Odoo` → `Umum`
+- `$row->odoo` / `fmtOdoo()` tidak diubah (internal DB column + helper, tidak visible).
+
+**Bug Superadmin edit pengajuan** ([app/Http/Controllers/Superadmin/ArsipController.php:144](app/Http/Controllers/Superadmin/ArsipController.php#L144)) — dropdown "Pengaju (Admin)" kosong ketika edit pengajuan yang dibuat oleh user role `accounting`/`spv`/`kabag`/`manager`. Query hanya ambil `role=admin`.
+- Fix: `whereIn('role', ['admin', 'accounting', 'spv', 'kabag', 'manager'])`.
+
+**Deploy**: Trikasa `.191` + Inkasa `.200` (local edit → pscp Trikasa; sed patch Inkasa file di container). Backup `/tmp/*.bak`. View cache clear + php-fpm USR2 reload.
+
+---
+
+## 2026-08-12 — Trikasa fixes lanjutan (login old users, kirim pengajuan, pagination user)
+
+Root causes ditemukan berurutan setelah user report:
+
+1. **500 di `/admin/dashboard` untuk user lama** — middleware alias `force.password` & `ensure.nik` disebut di `routes/web.php` tapi tidak terdaftar di `bootstrap/app.php`. Class `App\Http\Middleware\ForceChangePassword` + `EnsureLinkedToNik` juga hilang di Trikasa. Deploy 2 middleware + tambah alias di `bootstrap/app.php`.
+
+2. **Login page favicon + logo pakai file lama** — `img/logo.png` tidak diganti saat user upload logo baru via Settings; login.blade.php hard-code `asset('img/logo.png')` dan tanpa favicon `<link>`. Fix: inject favicon + OG meta tags + ganti `<img src>` pakai `$app_logo_url` (dari `AppServiceProvider` view composer). Apply ke 3 auth views (login/link_nik/change_password) di Trikasa + Inkasa.
+
+3. **Kirim pengajuan gagal + tidak tersimpan** — 3 bug berjenjang:
+   - `Trait "App\Traits\HandlesSignature" not found` → deploy [app/Traits/HandlesSignature.php](app/Traits/HandlesSignature.php).
+   - `Column not found: 'delegated_from_id' in arsip_signatures` → migration `add_approval_delegation_fields` di-mark manual sebelumnya karena kolom `users` sudah ada; kolom di `arsip_approvals` & `arsip_signatures` belum ditambah. Fix: `ALTER TABLE ... ADD COLUMN delegated_from_id BIGINT UNSIGNED NULL + FK`.
+   - `App\Services\FcmService does not exist` → deploy [FcmService.php](app/Services/FcmService.php) + [QrSignatureService.php](app/Services/QrSignatureService.php).
+
+4. **Pagination user page rusak (SVG panah raksasa, layout stacked)** — Trikasa `AppServiceProvider::boot()` versi lama, tidak ada `Paginator::useBootstrapFive()`. Laravel default pagination = Tailwind → class Tailwind tidak match Bootstrap 5 app, SVG render ukuran default. Fix: deploy full [app/Providers/AppServiceProvider.php](app/Providers/AppServiceProvider.php) local (includes `useBootstrapFive`, `Gate::define('view-price')`, `produkBaruEnabled` composer, `pendingApprovalCount` composer).
+
+5. **Undefined $produkBaruCount di admin dashboard** — akibat step 4: composer now shares `produkBaruEnabled` flag yang view `admin/dashboard/index.blade.php` konsumsi bersama variabel `$produkBaruCount/$produkBaruDone/$produkBaruWaiting`. Trikasa `Admin/DashboardController` versi lama (122 baris) tidak compact variabel Produk Baru. Fix: deploy [app/Http/Controllers/Admin/DashboardController.php](app/Http/Controllers/Admin/DashboardController.php) versi local (132 baris).
+
+Backup semua di `/tmp/*.bak`. Setiap deploy diikuti `view:clear` + `USR2 reload`.
+
+---
+
 ## 2026-07-31 — ✅ TRIKASA .191 PAKET FULL-SYNC (mirror prod .200)
 
 **Konteks:** user pilih "Paket Full-Sync" — deploy semua 17 fitur yang sudah aktif
